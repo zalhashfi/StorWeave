@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 storweave-core.workspace = true
+storweave-index.workspace = true
 fuser.workspace = true
 libc.workspace = true
 tokio.workspace = true

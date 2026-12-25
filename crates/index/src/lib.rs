@@ -47,18 +47,24 @@ impl Writer {
 #[derive(Clone)]
 pub struct Reader {
     pool: Arc<Mutex<Vec<Connection>>>,
+    cond: Arc<std::sync::Condvar>,
 }
 
 impl Reader {
-    /// Run `f` on a pooled read-only connection.
+    /// Run `f` on a pooled read-only connection, waiting for one to be free
+    /// instead of panicking when the pool is exhausted.
     pub fn call<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let conn = {
             let mut pool = self.pool.lock().expect("reader pool poisoned");
-            pool.pop().expect("reader pool is empty")
+            while pool.is_empty() {
+                pool = self.cond.wait(pool).expect("reader pool poisoned");
+            }
+            pool.pop().expect("pool was non-empty")
         };
         let out = f(&conn);
         let mut pool = self.pool.lock().expect("reader pool poisoned");
         pool.push(conn);
+        self.cond.notify_one();
         out
     }
 }
@@ -105,6 +111,7 @@ impl Index {
             writer: Writer { tx },
             reader: Reader {
                 pool: Arc::new(Mutex::new(pool)),
+                cond: Arc::new(std::sync::Condvar::new()),
             },
             path: Arc::new(path),
         })

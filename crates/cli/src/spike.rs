@@ -7,9 +7,8 @@
 //! - `--drive-id` + `--gdrive-secret`: live Google Drive, first 1 MiB fetched
 //!   once at mount time and served from memory.
 //!
-//! Live Telegram (`--tg-*`) is not linked into this binary yet: grammers-session
-//! uses `libsql`, which bundles its own SQLite and collides (`sqlite3_version`)
-//! with `rusqlite`. The Telegram backend crate builds and is tested on its own.
+//! - `--tg-session` + `--tg-channel` + `--tg-message`: live Telegram, one
+//!   document downloaded once at mount time and served from memory.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +25,8 @@ pub struct Options {
     pub tg_session: Option<PathBuf>,
     pub tg_channel: Option<String>,
     pub tg_message: Option<i32>,
+    pub tg_api_id: Option<i32>,
+    pub tg_api_hash: Option<String>,
 }
 
 pub async fn run(mountpoint: &Path, opts: Options) -> Result<(), StorWeaveError> {
@@ -46,13 +47,8 @@ pub async fn run(mountpoint: &Path, opts: Options) -> Result<(), StorWeaveError>
 
     let telegram_bytes = match (&opts.telegram_file, &opts.tg_session, &opts.tg_channel, opts.tg_message) {
         (Some(path), _, _, _) => Some(read_local(path)?),
-        // Live Telegram needs `storweave-backend-telegram`, which is not linked
-        // into this binary yet: grammers-session's `libsql` bundles its own
-        // SQLite and clashes with `rusqlite`'s `sqlite3_version`.
-        (None, Some(_), Some(_), Some(_)) => {
-            return Err(StorWeaveError::Unsupported(
-                "live Telegram mount: grammers-session libsql conflicts with rusqlite sqlite3_version",
-            ));
+        (None, Some(session), Some(channel), Some(message)) => {
+            Some(fetch_telegram(session, channel, message, &opts).await?)
         }
         _ => None,
     };
@@ -96,4 +92,31 @@ async fn fetch_drive(id: &str, secret: Option<&Path>) -> Result<Vec<u8>, StorWea
     }
     let hub = storweave_backend_gdrive::build_hub(&config).await?;
     storweave_backend_gdrive::read_head(&hub, id).await
+}
+
+async fn fetch_telegram(
+    session: &Path,
+    channel: &str,
+    message: i32,
+    opts: &Options,
+) -> Result<Vec<u8>, StorWeaveError> {
+    let api_id = opts
+        .tg_api_id
+        .ok_or_else(|| StorWeaveError::InvalidInput("--tg-api-id (or TG_API_ID) missing".into()))?;
+    let _api_hash = opts
+        .tg_api_hash
+        .as_deref()
+        .ok_or_else(|| StorWeaveError::InvalidInput("--tg-api-hash (or TG_API_HASH) missing".into()))?;
+    let telegram = storweave_backend_telegram::Telegram::connect(session, api_id).await?;
+    if !telegram.is_authorized().await? {
+        return Err(StorWeaveError::Unauthorized(format!(
+            "telegram session {session:?} is not signed in (run the login flow first)"
+        )));
+    }
+    let peer = telegram.resolve_channel(channel).await?;
+    let tmp = std::env::temp_dir().join(format!("storweave-spike-{}.bin", std::process::id()));
+    telegram.download_file(peer, message, &tmp).await?;
+    let bytes = read_local(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(bytes)
 }

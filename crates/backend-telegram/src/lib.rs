@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use grammers_client::session::types::PeerRef;
 use grammers_client::{Client, SignInError};
-use grammers_session::storages::SqliteSession;
+mod session_file;
+pub use session_file::{FileSession, FileSessionError};
 use storweave_core::error::{Retry, StorWeaveError};
 
 mod telegram_align;
@@ -80,8 +81,7 @@ impl Telegram {
         let session_path = session_path.as_ref().to_path_buf();
         restrict_session_file(&session_path)?;
         let session = Arc::new(
-            SqliteSession::open(&session_path)
-                .await
+            FileSession::open(&session_path)
                 .map_err(|e| StorWeaveError::Transient(format!("session open: {e}")))?,
         );
         let grammers_client::SenderPool { runner, handle, .. } =
@@ -456,5 +456,38 @@ mod tests {
         let s = format!("{login:?}");
         assert!(!s.contains("super-secret"));
         assert!(s.contains("<redacted>"));
+    }
+}
+
+#[cfg(test)]
+mod session_file_tests {
+    use super::*;
+    use grammers_session::Session as _;
+
+    #[tokio::test]
+    async fn file_session_roundtrip_and_0600() {
+        let dir = std::env::temp_dir().join(format!("sw-session-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let session = FileSession::open(&path).unwrap();
+            session.set_home_dc_id(4).await.unwrap();
+        }
+        // A second open must see the persisted home_dc.
+        let session = FileSession::open(&path).unwrap();
+        assert_eq!(session.home_dc_id().unwrap(), 4);
+        assert!(session.dc_option(1).unwrap().is_some());
+
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Corrupt file must error, not silently reset to a fresh login.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(FileSession::open(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/fs-linux",
     "crates/backend-gdrive",
     "crates/backend-telegram",
+    "crates/cache",
     "crates/cli",
 ]
 
@@ -25,7 +26,9 @@ all = { level = "warn", priority = -1 }
 storweave-core = { path = "crates/core" }
 storweave-index = { path = "crates/index" }
 storweave-fs-linux = { path = "crates/fs-linux" }
+storweave-cache = { path = "crates/cache" }
 storweave-backend-gdrive = { path = "crates/backend-gdrive" }
+storweave-backend-telegram = { path = "crates/backend-telegram" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "net", "io-util"] }
 thiserror = "2"

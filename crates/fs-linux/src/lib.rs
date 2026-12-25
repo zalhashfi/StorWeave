@@ -8,6 +8,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod lru;
+
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     KernelConfig, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
@@ -178,6 +180,7 @@ pub struct ReadOnlyFs<F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + 
     pub tree: VirtualTree,
     pub read: F,
     pub total_bytes: u64,
+    pub inodes: lru::InodeCache,
 }
 
 impl<F> ReadOnlyFs<F>
@@ -189,7 +192,14 @@ where
             tree,
             read,
             total_bytes,
+            inodes: lru::InodeCache::new(storweave_index::DEFAULT_LRU_INODES),
         }
+    }
+
+    /// Replace the inode cache (tests and `--lru-inodes`).
+    pub fn with_inode_cache(mut self, inodes: lru::InodeCache) -> Self {
+        self.inodes = inodes;
+        self
     }
 }
 

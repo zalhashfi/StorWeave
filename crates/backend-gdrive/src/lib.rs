@@ -379,3 +379,97 @@ mod tests {
     }
 }
 
+/// One delta batch from `changes.list`.
+#[derive(Debug, Clone, Default)]
+pub struct Delta {
+    /// Files that changed; `removed` entries carry only an id.
+    pub files: Vec<ChangedFile>,
+    /// Token to use for the next `changes.list` call. Present when the end of
+    /// the list was reached.
+    pub new_start_page_token: Option<String>,
+    /// Present when more pages remain for this token.
+    pub next_page_token: Option<String>,
+}
+
+/// A single change entry, flattened to what the index needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub id: String,
+    pub name: Option<String>,
+    pub parent_id: Option<String>,
+    pub size: Option<i64>,
+    pub mime: Option<String>,
+    pub trashed: bool,
+    pub removed: bool,
+    pub modified_at: Option<i64>,
+}
+
+/// Pull one page of deltas starting at `page_token`. A `410 Gone` means the
+/// token expired: the caller must full-resync (local state is left intact).
+pub async fn list_changes<C>(
+    hub: &DriveHub<C>,
+    page_token: &str,
+) -> Result<Delta, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let (_, list) = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.changes()
+            .list(page_token)
+            .page_size(100)
+            .doit()
+            .await
+            .map_err(map_google_error)
+    })
+    .await?;
+
+    let files = list
+        .changes
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|change| {
+            let id = change.file_id.or_else(|| {
+                change
+                    .file
+                    .as_ref()
+                    .and_then(|f| f.id.clone())
+            })?;
+            let removed = change.removed.unwrap_or(false);
+            let file = change.file.unwrap_or_default();
+            Some(ChangedFile {
+                id,
+                name: file.name,
+                parent_id: file.parents.and_then(|p| p.into_iter().next()),
+                size: file.size,
+                mime: file.mime_type,
+                trashed: file.trashed.unwrap_or(false),
+                removed,
+                modified_at: file.modified_time.and_then(|t| t.timestamp().into()),
+            })
+        })
+        .collect();
+
+    Ok(Delta {
+        files,
+        new_start_page_token: list.new_start_page_token,
+        next_page_token: list.next_page_token,
+    })
+}
+
+/// Full-resync trigger: `410 Gone` from `changes.list` means the stored token
+/// is stale. Returns true when the error is a resync signal.
+pub fn is_resync_required(err: &StorWeaveError) -> bool {
+    err.retry() == Retry::Resync
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn resync_detected_from_retry_policy() {
+        assert!(is_resync_required(&StorWeaveError::ResyncRequired));
+        assert!(!is_resync_required(&StorWeaveError::Transient("500".into())));
+        assert!(!is_resync_required(&StorWeaveError::NotFound("x".into())));
+    }
+}

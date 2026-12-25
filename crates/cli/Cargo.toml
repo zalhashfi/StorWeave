@@ -16,6 +16,8 @@ path = "src/main.rs"
 storweave-core.workspace = true
 storweave-index.workspace = true
 storweave-fs-linux.workspace = true
+storweave-cache.workspace = true
 storweave-backend-gdrive.workspace = true
+storweave-backend-telegram.workspace = true
 clap = { workspace = true, features = ["env"] }
 tokio.workspace = true

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use storweave_core::error::StorWeaveError;
 
+mod mount;
 mod spike;
 
 #[derive(Parser)]
@@ -21,6 +22,43 @@ enum Command {
         /// Path to the SQLite index.
         #[arg(long, default_value = "storweave.db")]
         db: PathBuf,
+    },
+    /// Mount a read-only FUSE tree for one backend (gdrive|telegram) at
+    /// `--mountpoint`; root entries are fetched once at mount time.
+    Mount {
+        /// Backend to mount: `gdrive` or `telegram`.
+        #[arg(long)]
+        backend: String,
+        /// Where to mount.
+        #[arg(long)]
+        mountpoint: PathBuf,
+        /// Google Drive file id to expose.
+        #[arg(long)]
+        drive_id: Option<String>,
+        /// Path to the OAuth client secret JSON.
+        #[arg(long)]
+        gdrive_secret: Option<PathBuf>,
+        /// Path to a signed-in Telegram session file.
+        #[arg(long)]
+        tg_session: Option<PathBuf>,
+        /// Telegram channel username.
+        #[arg(long)]
+        tg_channel: Option<String>,
+        /// Telegram api id (env `TG_API_ID`).
+        #[arg(long, env = "TG_API_ID")]
+        tg_api_id: Option<i32>,
+        /// Telegram api hash (env `TG_API_HASH`).
+        #[arg(long, env = "TG_API_HASH")]
+        tg_api_hash: Option<String>,
+        /// Inode LRU bound (default 50000).
+        #[arg(long)]
+        lru_inodes: Option<usize>,
+        /// Read-cache directory (L2). Disabled when omitted.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Read-cache budget in bytes (default 1 GiB).
+        #[arg(long)]
+        cache_bytes: Option<u64>,
     },
     /// Mount a read-only FUSE demo tree with one Drive file and one Telegram
     /// file: local paths (offline) or a live Drive file id.
@@ -49,6 +87,12 @@ enum Command {
         /// Live Telegram: message id of the document to read.
         #[arg(long)]
         tg_message: Option<i32>,
+        /// Telegram api id (env `TG_API_ID`).
+        #[arg(long, env = "TG_API_ID")]
+        tg_api_id: Option<i32>,
+        /// Telegram api hash (env `TG_API_HASH`).
+        #[arg(long, env = "TG_API_HASH")]
+        tg_api_hash: Option<String>,
     },
 }
 
@@ -56,6 +100,38 @@ fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Status { db } => cmd_status(&db),
+        Command::Mount {
+            backend,
+            mountpoint,
+            drive_id,
+            gdrive_secret,
+            tg_session,
+            tg_channel,
+            tg_api_id,
+            tg_api_hash,
+            lru_inodes,
+            cache_dir,
+            cache_bytes,
+        } => {
+            let options = mount::MountOptions {
+                backend,
+                mountpoint,
+                drive_id,
+                gdrive_secret,
+                tg_session,
+                tg_channel,
+                tg_api_id,
+                tg_api_hash,
+                lru_inodes,
+                cache_dir,
+                cache_bytes,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| StorWeaveError::Transient(format!("runtime: {e}")))
+                .and_then(|runtime| runtime.block_on(async { mount::run(options).await }))
+        }
         Command::SpikeMount {
             mountpoint,
             drive_file,
@@ -65,6 +141,8 @@ fn main() -> std::process::ExitCode {
             tg_session,
             tg_channel,
             tg_message,
+            tg_api_id,
+            tg_api_hash,
         } => {
             let options = spike::Options {
                 drive_file,
@@ -74,6 +152,8 @@ fn main() -> std::process::ExitCode {
                 tg_session,
                 tg_channel,
                 tg_message,
+                tg_api_id,
+                tg_api_hash,
             };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
