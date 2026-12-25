@@ -454,16 +454,29 @@ pub fn mount_options() -> Config {
     config
 }
 
-/// Mount `fs` at `mountpoint` and block until it is unmounted.
-pub fn mount_readonly<F>(
-    fs: ReadOnlyFs<F>,
-    mountpoint: PathBuf,
-) -> io::Result<()>
+/// Mount `fs` at `mountpoint` and block until it is unmounted. `SIGINT` and
+/// `SIGTERM` trigger a clean unmount (no stale mount left behind).
+///
+/// Must be called from inside a Tokio runtime: the signal listeners use
+/// `tokio::signal`.
+pub fn mount_readonly<F>(fs: ReadOnlyFs<F>, mountpoint: PathBuf) -> io::Result<()>
 where
     F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync + 'static,
 {
     std::fs::create_dir_all(&mountpoint)?;
-    fuser::mount(fs, &mountpoint, &mount_options())
+    let session = fuser::spawn_mount(fs, &mountpoint, &mount_options())?;
+    let runtime = tokio::runtime::Handle::current();
+    runtime.block_on(async move {
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+        Ok::<(), io::Error>(())
+    })?;
+    session.umount_and_join()
 }
 
 #[cfg(test)]

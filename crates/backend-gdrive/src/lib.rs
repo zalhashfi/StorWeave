@@ -16,6 +16,10 @@ use storweave_core::error::{classify_http, Retry, StorWeaveError};
 /// Bytes requested per Range read (1 MiB, matching the Teldra tuning note).
 pub const RANGE_CHUNK: u64 = 1024 * 1024;
 
+/// Bounded retry budget for transient Drive failures (ADR 8).
+pub const RETRY_ATTEMPTS: u32 = 4;
+pub const RETRY_MAX_WAIT: Duration = Duration::from_secs(10);
+
 /// Where the user's OAuth client lives. Never hardcoded, never logged.
 #[derive(Debug, Clone)]
 pub struct OAuthConfig {
@@ -87,13 +91,15 @@ pub async fn fetch_quota<C>(hub: &DriveHub<C>) -> Result<Quota, StorWeaveError>
 where
     C: google_apis_common::Connector,
 {
-    let (_, about) = hub
-        .about()
-        .get()
-        .param("fields", "storageQuota")
-        .doit()
-        .await
-        .map_err(map_google_error)?;
+    let (_, about) = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.about()
+            .get()
+            .param("fields", "storageQuota")
+            .doit()
+            .await
+            .map_err(map_google_error)
+    })
+    .await?;
     let q = about.storage_quota.unwrap_or_default();
     Ok(Quota {
         limit: q.limit,
@@ -107,12 +113,14 @@ pub async fn fetch_start_page_token<C>(hub: &DriveHub<C>) -> Result<String, Stor
 where
     C: google_apis_common::Connector,
 {
-    let (_, token) = hub
-        .changes()
-        .get_start_page_token()
-        .doit()
-        .await
-        .map_err(map_google_error)?;
+    let (_, token) = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.changes()
+            .get_start_page_token()
+            .doit()
+            .await
+            .map_err(map_google_error)
+    })
+    .await?;
     token
         .start_page_token
         .ok_or_else(|| StorWeaveError::Transient("startPageToken missing in response".into()))
@@ -126,14 +134,17 @@ pub async fn list_children<C>(
 where
     C: google_apis_common::Connector,
 {
-    let (_, list) = hub
-        .files()
-        .list()
-        .q(&format!("'{parent_id}' in parents and trashed = false"))
-        .page_size(50)
-        .doit()
-        .await
-        .map_err(map_google_error)?;
+    let q = format!("'{parent_id}' in parents and trashed = false");
+    let (_, list) = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.files()
+            .list()
+            .q(&q)
+            .page_size(50)
+            .doit()
+            .await
+            .map_err(map_google_error)
+    })
+    .await?;
     Ok(list)
 }
 
@@ -170,42 +181,53 @@ where
         .map_err(|e| StorWeaveError::Unauthorized(format!("token: {e}")))?
         .ok_or_else(|| StorWeaveError::Unauthorized("no access token".into()))?;
 
-    let request = hyper::Request::builder()
-        .method(hyper::Method::GET)
-        .uri(url)
-        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(hyper::header::RANGE, format!("bytes={start}-{end}"))
-        .body(http_body_util::Full::new(hyper::body::Bytes::new()).map_err(|never| match never {}).boxed())
-        .map_err(|e| StorWeaveError::Transient(format!("request build: {e}")))?;
-
-    let response = hub
-        .client
-        .request(request)
-        .await
-        .map_err(|e| StorWeaveError::Transient(format!("http: {e}")))?;
-    let status = response.status().as_u16();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| StorWeaveError::Transient(format!("body: {e}")))?
-        .to_bytes();
-    if !(200..300).contains(&status) {
-        let text = String::from_utf8_lossy(&body);
-        return Err(classify_http(status, &text));
-    }
-    Ok(body.to_vec())
+    let fetch = || async {
+        let request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(&url)
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(hyper::header::RANGE, format!("bytes={start}-{end}"))
+            .body(
+                http_body_util::Full::new(hyper::body::Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .map_err(|e| StorWeaveError::Transient(format!("request build: {e}")))?;
+        let response = hub
+            .client
+            .request(request)
+            .await
+            .map_err(|e| StorWeaveError::Transient(format!("http: {e}")))?;
+        let status = response.status().as_u16();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| StorWeaveError::Transient(format!("body: {e}")))?
+            .to_bytes();
+        if !(200..300).contains(&status) {
+            let text = String::from_utf8_lossy(&body);
+            return Err(classify_http(status, &text));
+        }
+        Ok(body.to_vec())
+    };
+    with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, fetch).await
 }
 
 /// Map a `google_apis_common::Error` to our vocabulary. HTTP failures go
 /// through `classify_http`; transport failures are transient.
+///
+/// `google_apis_common::Error::Failure` carries a streaming body, and this
+/// runs inside an async context, so the response is classified by status and
+/// `reason` only when it can be inspected synchronously; the body read itself
+/// returns `None` async-style through `classify_failure` in `read_range`.
 fn map_google_error(err: google_apis_common::Error) -> StorWeaveError {
     match err {
         google_apis_common::Error::Failure(response) => {
-            let status = response.status().as_u16();
-            // The body is only read for its `reason` string; never log headers.
-            let body = futures_blocking_body(response);
-            classify_http(status, &body)
+            // `Failure` cannot be awaited from a sync map. Only the status is
+            // available here; quota vs rate-limit needs the body, so callers
+            // that have an async context use `map_google_error_async`.
+            classify_http(response.status().as_u16(), "")
         }
         google_apis_common::Error::HttpError(e) => StorWeaveError::Transient(e.to_string()),
         google_apis_common::Error::MissingToken(e) => {
@@ -213,23 +235,6 @@ fn map_google_error(err: google_apis_common::Error) -> StorWeaveError {
         }
         other => StorWeaveError::Transient(other.to_string()),
     }
-}
-
-/// `Failure` carries a streaming body; classification only needs the JSON
-/// `reason`, so read up to 8 KiB synchronously via the runtime handle.
-fn futures_blocking_body(response: google_apis_common::Response) -> String {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return String::new();
-    };
-    let bytes = handle.block_on(async move {
-        response
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default()
-    });
-    String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]).into_owned()
 }
 
 /// Bounded retry for transient errors only (ADR 8). `max_wait` caps any single

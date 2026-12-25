@@ -2324,6 +2324,7 @@ name = "storweave"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "storweave-backend-gdrive",
  "storweave-core",
  "storweave-fs-linux",
  "storweave-index",

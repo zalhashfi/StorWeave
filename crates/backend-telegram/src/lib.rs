@@ -165,11 +165,7 @@ impl Telegram {
     pub async fn send_file(&self, source: &Path, peer: PeerRef) -> Result<i32, StorWeaveError> {
         // `upload_file` is behind the optional `fs` feature; open the file
         // ourselves so the default feature set stays minimal.
-        let mut file = tokio::fs::File::open(source)
-            .await
-            .map_err(|e| StorWeaveError::Transient(format!("open {source:?}: {e}")))?;
-        let size = file
-            .metadata()
+        let size = tokio::fs::metadata(source)
             .await
             .map_err(|e| StorWeaveError::Transient(format!("stat {source:?}: {e}")))?
             .len() as usize;
@@ -177,16 +173,28 @@ impl Telegram {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let uploaded = self
-            .client
-            .upload_stream(&mut file, size, name)
-            .await
-            .map_err(|e| StorWeaveError::Transient(format!("upload: {e}")))?;
-        let message = self
-            .client
-            .send_message(peer, grammers_client::message::InputMessage::new().document(uploaded))
-            .await
-            .map_err(map_invocation)?;
+        let message = with_telegram_retry(
+            MAX_FLOOD_WAIT,
+            || async {
+                let mut file = tokio::fs::File::open(source)
+                    .await
+                    .map_err(|e| StorWeaveError::Transient(format!("open {source:?}: {e}")))?;
+                let uploaded = self
+                    .client
+                    .upload_stream(&mut file, size, name.clone())
+                    .await
+                    .map_err(|e| StorWeaveError::Transient(format!("upload: {e}")))?;
+                self.client
+                    .send_message(
+                        peer,
+                        grammers_client::message::InputMessage::new().document(uploaded),
+                    )
+                    .await
+                    .map_err(map_invocation)
+            },
+            || async { Ok(()) },
+        )
+        .await?;
         Ok(message.id())
     }
 
@@ -197,38 +205,56 @@ impl Telegram {
         message_id: i32,
         out: &Path,
     ) -> Result<(), StorWeaveError> {
-        let messages = self
-            .client
-            .get_messages_by_id(peer, &[message_id])
-            .await
-            .map_err(map_invocation)?;
-        let message = messages
-            .into_iter()
-            .flatten()
-            .next()
-            .ok_or_else(|| StorWeaveError::NotFound(format!("message {message_id}")))?;
-        let media = message
-            .media()
-            .ok_or_else(|| StorWeaveError::NotFound("message has no media".into()))?;
-        let mut download = self.client.iter_download(&media);
-        let mut file = tokio::fs::File::create(out)
-            .await
-            .map_err(|e| StorWeaveError::Transient(format!("create {out:?}: {e}")))?;
         use tokio::io::AsyncWriteExt;
-        loop {
-            match download.next().await {
-                Ok(Some(chunk)) => file
-                    .write_all(&chunk)
+
+        let fetch_media = || async {
+            let messages = self
+                .client
+                .get_messages_by_id(peer, &[message_id])
+                .await
+                .map_err(map_invocation)?;
+            let message = messages
+                .into_iter()
+                .flatten()
+                .next()
+                .ok_or_else(|| StorWeaveError::NotFound(format!("message {message_id}")))?;
+            message
+                .media()
+                .ok_or_else(|| StorWeaveError::NotFound("message has no media".into()))
+        };
+
+        // The media reference is captured per attempt; `FILE_REFERENCE_EXPIRED`
+        // triggers a fresh `get_messages_by_id` before the next attempt.
+        let media = std::sync::Mutex::new(Some(fetch_media().await?));
+        with_telegram_retry(
+            MAX_FLOOD_WAIT,
+            || async {
+                let media = media.lock().expect("media mutex").clone().expect("media refetched");
+                let mut download = self.client.iter_download(&media);
+                let mut file = tokio::fs::File::create(out)
                     .await
-                    .map_err(|e| StorWeaveError::Transient(format!("write: {e}")))?,
-                Ok(None) => break,
-                Err(e) => return Err(map_invocation(e)),
-            }
-        }
-        file.flush()
-            .await
-            .map_err(|e| StorWeaveError::Transient(format!("flush: {e}")))?;
-        Ok(())
+                    .map_err(|e| StorWeaveError::Transient(format!("create {out:?}: {e}")))?;
+                loop {
+                    match download.next().await {
+                        Ok(Some(chunk)) => file
+                            .write_all(&chunk)
+                            .await
+                            .map_err(|e| StorWeaveError::Transient(format!("write: {e}")))?,
+                        Ok(None) => break,
+                        Err(e) => return Err(map_invocation(e)),
+                    }
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| StorWeaveError::Transient(format!("flush: {e}")))?;
+                Ok(())
+            },
+            || async {
+                *media.lock().expect("media mutex") = Some(fetch_media().await?);
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub fn session_path(&self) -> &Path {

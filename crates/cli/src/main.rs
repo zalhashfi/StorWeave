@@ -22,8 +22,8 @@ enum Command {
         #[arg(long, default_value = "storweave.db")]
         db: PathBuf,
     },
-    /// Mount a read-only FUSE demo tree: one file from Google Drive and one
-    /// from Telegram (or local files when `--from-dir` is used).
+    /// Mount a read-only FUSE demo tree with one Drive file and one Telegram
+    /// file: local paths (offline) or a live Drive file id.
     SpikeMount {
         /// Where to mount.
         #[arg(long)]
@@ -34,6 +34,21 @@ enum Command {
         /// A local file to expose as the Telegram file (offline demo).
         #[arg(long)]
         telegram_file: Option<PathBuf>,
+        /// Live Google Drive: file id to read the first 1 MiB of.
+        #[arg(long)]
+        drive_id: Option<String>,
+        /// Live Google Drive: path to the user's OAuth client secret JSON.
+        #[arg(long)]
+        gdrive_secret: Option<PathBuf>,
+        /// Live Telegram: path to a signed-in session file.
+        #[arg(long)]
+        tg_session: Option<PathBuf>,
+        /// Live Telegram: channel username (e.g. `my_channel`).
+        #[arg(long)]
+        tg_channel: Option<String>,
+        /// Live Telegram: message id of the document to read.
+        #[arg(long)]
+        tg_message: Option<i32>,
     },
 }
 
@@ -45,7 +60,27 @@ fn main() -> std::process::ExitCode {
             mountpoint,
             drive_file,
             telegram_file,
-        } => spike::run(&mountpoint, drive_file.as_deref(), telegram_file.as_deref()),
+            drive_id,
+            gdrive_secret,
+            tg_session,
+            tg_channel,
+            tg_message,
+        } => {
+            let options = spike::Options {
+                drive_file,
+                telegram_file,
+                drive_id,
+                gdrive_secret,
+                tg_session,
+                tg_channel,
+                tg_message,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| StorWeaveError::Transient(format!("runtime: {e}")))
+                .and_then(|runtime| runtime.block_on(async { spike::run(&mountpoint, options).await }))
+        }
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
