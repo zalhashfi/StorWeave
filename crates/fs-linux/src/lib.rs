@@ -1,0 +1,532 @@
+//! Linux FUSE mount (read-only spike): a virtual tree served from an in-memory
+//! map, proving mount/getattr/readdir/open/read/statfs and the clean `ENOTSUP`
+//! rejection of the POSIX operations the Archive/Media profile does not support.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fuser::{
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    KernelConfig, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
+    ReplyOpen, ReplyStatfs, Request, SetAttr,
+};
+use storweave_core::error::{errno, StorWeaveError};
+
+const TTL: Duration = Duration::from_secs(1);
+const ROOT: u64 = 1;
+const BLOCK_SIZE: u32 = 4096;
+
+/// One in-memory node.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub ino: u64,
+    pub parent: u64,
+    pub name: String,
+    pub kind: NodeKind,
+    pub size: u64,
+    pub mtime: SystemTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Dir,
+}
+
+/// Read-only tree held entirely in memory. `ino` 1 is the root.
+#[derive(Debug, Default)]
+pub struct VirtualTree {
+    nodes: BTreeMap<u64, Node>,
+    children: BTreeMap<u64, Vec<u64>>,
+    next_ino: u64,
+}
+
+impl VirtualTree {
+    pub fn new() -> Self {
+        let mut tree = Self {
+            nodes: BTreeMap::new(),
+            children: BTreeMap::new(),
+            next_ino: 2,
+        };
+        tree.nodes.insert(
+            ROOT,
+            Node {
+                ino: ROOT,
+                parent: ROOT,
+                name: String::from("/"),
+                kind: NodeKind::Dir,
+                size: 0,
+                mtime: UNIX_EPOCH,
+            },
+        );
+        tree
+    }
+
+    /// Add a directory under `parent`. Returns its inode.
+    pub fn add_dir(&mut self, parent: u64, name: &str) -> u64 {
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let node = Node {
+            ino,
+            parent,
+            name: name.to_string(),
+            kind: NodeKind::Dir,
+            size: 0,
+            mtime: SystemTime::now(),
+        };
+        self.nodes.insert(ino, node);
+        self.children.entry(parent).or_default().push(ino);
+        ino
+    }
+
+    /// Add a file under `parent`. Returns its inode.
+    pub fn add_file(&mut self, parent: u64, name: &str, data: &[u8]) -> u64 {
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let node = Node {
+            ino,
+            parent,
+            name: name.to_string(),
+            kind: NodeKind::File,
+            size: data.len() as u64,
+            mtime: SystemTime::now(),
+        };
+        self.nodes.insert(ino, node);
+        self.children.entry(parent).or_default().push(ino);
+        ino
+    }
+
+    pub fn node(&self, ino: u64) -> Option<&Node> {
+        self.nodes.get(&ino)
+    }
+
+    pub fn children(&self, ino: u64) -> &[u64] {
+        self.children.get(&ino).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn lookup(&self, parent: u64, name: &str) -> Option<u64> {
+        self.children(parent)
+            .iter()
+            .copied()
+            .find(|ino| self.nodes.get(ino).is_some_and(|n| n.name == name))
+    }
+
+    /// Read a byte range `[offset, offset+size)` of a file, clamped to its size.
+    pub fn read_range(&self, ino: u64, offset: u64, size: u32, data: &[u8]) -> Result<Vec<u8>, StorWeaveError> {
+        let node = self
+            .node(ino)
+            .ok_or_else(|| StorWeaveError::NotFound(format!("inode {ino}")))?;
+        match node.kind {
+            NodeKind::Dir => Err(StorWeaveError::Unsupported("read on directory")),
+            NodeKind::File => {
+                if offset >= node.size {
+                    return Ok(Vec::new());
+                }
+                let start = (offset as usize).min(data.len());
+                let end = (start + size as usize).min(data.len());
+                Ok(data[start..end].to_vec())
+            }
+        }
+    }
+}
+
+/// Resolve a child name on `parent` and return the errno the FUSE layer reports.
+pub fn lookup_errno(tree: &VirtualTree, parent: u64, name: &str) -> Result<u64, i32> {
+    match tree.node(parent) {
+        None => Err(errno::ENOENT),
+        Some(node) if node.kind != NodeKind::Dir => Err(errno::ENOTDIR),
+        Some(_) => tree.lookup(parent, name).ok_or(errno::ENOENT),
+    }
+}
+
+fn attr(node: &Node) -> FileAttr {
+    FileAttr {
+        ino: INodeNo(node.ino),
+        size: node.size,
+        blocks: node.size.div_ceil(BLOCK_SIZE as u64),
+        atime: node.mtime,
+        mtime: node.mtime,
+        ctime: node.mtime,
+        crtime: node.mtime,
+        kind: match node.kind {
+            NodeKind::File => FileType::RegularFile,
+            NodeKind::Dir => FileType::Directory,
+        },
+        perm: match node.kind {
+            NodeKind::File => 0o444,
+            NodeKind::Dir => 0o555,
+        },
+        nlink: match node.kind {
+            NodeKind::File => 1,
+            NodeKind::Dir => 2,
+        },
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+/// Read-only FUSE adapter over a [`VirtualTree`]. Data bytes are supplied by a
+/// closure keyed by inode so the same adapter serves both the in-memory spike
+/// and the CLI demo (where data comes from a backend).
+pub struct ReadOnlyFs<F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync> {
+    pub tree: VirtualTree,
+    pub read: F,
+    pub total_bytes: u64,
+}
+
+impl<F> ReadOnlyFs<F>
+where
+    F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync,
+{
+    pub fn new(tree: VirtualTree, read: F, total_bytes: u64) -> Self {
+        Self {
+            tree,
+            read,
+            total_bytes,
+        }
+    }
+}
+
+impl<F> Filesystem for ReadOnlyFs<F>
+where
+    F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync + 'static,
+{
+    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        match self.tree.node(parent.into()) {
+            Some(node) if node.kind != NodeKind::Dir => {
+                reply.error(Errno::ENOTDIR);
+                return;
+            }
+            None => {
+                reply.error(Errno::ENOENT);
+                return;
+            }
+            Some(_) => {}
+        }
+        match self.tree.lookup(parent.into(), &name.to_string_lossy()) {
+            Some(ino) => {
+                let node = self.tree.node(ino).expect("lookup returned a missing node");
+                reply.entry(&TTL, &attr(node), Generation(0));
+            }
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.tree.node(ino.into()) {
+            Some(node) => reply.attr(&TTL, &attr(node)),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        match self.tree.node(ino.into()) {
+            Some(node) if node.kind == NodeKind::File => {
+                if _flags.acc_mode() != fuser::OpenAccMode::O_RDONLY {
+                    reply.error(Errno::EROFS);
+                } else {
+                    reply.opened(FileHandle(node.ino), FopenFlags::empty())
+                }
+            }
+            Some(_) => reply.error(Errno::EISDIR),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn read(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<fuser::LockOwner>,
+        reply: ReplyData,
+    ) {
+        let ino = u64::from(ino);
+        let Some(node) = self.tree.node(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::File {
+            reply.error(Errno::EISDIR);
+            return;
+        }
+        if offset >= node.size {
+            reply.data(&[]);
+            return;
+        }
+        let want = size.min((node.size - offset).min(u32::MAX as u64) as u32);
+        match (self.read)(ino, offset, want) {
+            Ok(data) => reply.data(&data),
+            Err(e) => reply.error(errno_to_fuser(e)),
+        }
+    }
+
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let ino = u64::from(ino);
+        let Some(node) = self.tree.node(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if node.kind != NodeKind::Dir {
+            reply.error(Errno::ENOTDIR);
+            return;
+        }
+
+        let mut entries: Vec<(u64, FileType, String)> = vec![
+            (ino, FileType::Directory, ".".into()),
+            (node.parent, FileType::Directory, "..".into()),
+        ];
+        for &child in self.tree.children(ino) {
+            if let Some(c) = self.tree.node(child) {
+                let kind = match c.kind {
+                    NodeKind::File => FileType::RegularFile,
+                    NodeKind::Dir => FileType::Directory,
+                };
+                entries.push((child, kind, c.name.clone()));
+            }
+        }
+        for (i, (child, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
+            if reply.add(INodeNo(child), (i + 1) as u64, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let blocks = self.total_bytes.div_ceil(BLOCK_SIZE as u64);
+        reply.statfs(blocks, 0, 0, 0, 0, BLOCK_SIZE, 255, 0);
+    }
+
+    // --- Unsupported POSIX operations: fail with ENOTSUP, never emulate. ---
+
+    fn link(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn setattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _changes: SetAttr,
+        _fh: Option<FileHandle>,
+        _kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn setlk(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: fuser::LockOwner,
+        _start: u64,
+        _end: u64,
+        _lock_type: fuser::LockType,
+        _pid: u32,
+        _sleep: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn create(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: fuser::Mode,
+        _umask: fuser::Mode,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
+        _security_contexts: &[fuser::SecurityContext<'_>],
+        reply: fuser::ReplyCreate,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn mkdir(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: fuser::Mode,
+        _umask: fuser::Mode,
+        _owner: fuser::Owner,
+        _security_contexts: &[fuser::SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn unlink(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: fuser::ReplyEmpty) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn rmdir(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: fuser::ReplyEmpty) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn rename(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        _flags: fuser::RenameFlags,
+        _owner: Option<fuser::Owner>,
+        reply: fuser::ReplyEmpty,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        _data: &[u8],
+        _write_flags: fuser::WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<fuser::LockOwner>,
+        reply: fuser::ReplyWrite,
+    ) {
+        reply.error(Errno::ENOTSUP);
+    }
+}
+
+fn errno_to_fuser(e: StorWeaveError) -> Errno {
+    match e.errno() {
+        n if n == errno::EACCES => Errno::EACCES,
+        n if n == errno::EAGAIN => Errno::EAGAIN,
+        n if n == errno::EIO => Errno::EIO,
+        n if n == errno::ENOENT => Errno::ENOENT,
+        n if n == errno::ENOSPC => Errno::ENOSPC,
+        n if n == errno::ENOTSUP => Errno::ENOTSUP,
+        n if n == errno::ETIMEDOUT => Errno::ETIMEDOUT,
+        _ => Errno::EIO,
+    }
+}
+
+/// Mount options for the read-only spike mount.
+pub fn mount_options() -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![MountOption::RO, MountOption::FSName("storweave".into())];
+    config
+}
+
+/// Mount `fs` at `mountpoint` and block until it is unmounted.
+pub fn mount_readonly<F>(
+    fs: ReadOnlyFs<F>,
+    mountpoint: PathBuf,
+) -> io::Result<()>
+where
+    F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync + 'static,
+{
+    std::fs::create_dir_all(&mountpoint)?;
+    fuser::mount(fs, &mountpoint, &mount_options())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_lookup_and_attrs() {
+        let mut tree = VirtualTree::new();
+        let dir = tree.add_dir(ROOT, "media");
+        let file = tree.add_file(dir, "a.txt", b"hello");
+        assert_eq!(tree.lookup(ROOT, "media"), Some(dir));
+        assert_eq!(tree.lookup(dir, "a.txt"), Some(file));
+        assert_eq!(tree.lookup(dir, "missing"), None);
+
+        let node = tree.node(file).unwrap();
+        assert_eq!(node.kind, NodeKind::File);
+        let a = attr(node);
+        assert_eq!(a.size, 5);
+        assert_eq!(a.kind, FileType::RegularFile);
+        assert_eq!(a.perm, 0o444);
+        assert_eq!(a.blocks, 1);
+
+        let d = attr(tree.node(dir).unwrap());
+        assert_eq!(d.kind, FileType::Directory);
+        assert_eq!(d.perm, 0o555);
+        assert_eq!(d.nlink, 2);
+    }
+
+    #[test]
+    fn children_are_listed_in_insertion_order() {
+        let mut tree = VirtualTree::new();
+        let a = tree.add_file(ROOT, "a", b"1");
+        let b = tree.add_dir(ROOT, "b");
+        assert_eq!(tree.children(ROOT), &[a, b]);
+    }
+
+    #[test]
+    fn lookup_and_read_semantics() {
+        let mut tree = VirtualTree::new();
+        let dir = tree.add_dir(ROOT, "media");
+        let file = tree.add_file(dir, "a.txt", b"hello world");
+
+        assert_eq!(lookup_errno(&tree, dir, "a.txt"), Ok(file));
+        assert_eq!(lookup_errno(&tree, dir, "missing"), Err(errno::ENOENT));
+        assert_eq!(lookup_errno(&tree, ROOT, "missing"), Err(errno::ENOENT));
+        assert_eq!(lookup_errno(&tree, file, "x"), Err(errno::ENOTDIR));
+        assert_eq!(lookup_errno(&tree, 999, "x"), Err(errno::ENOENT));
+
+        let data = b"hello world";
+        assert_eq!(tree.read_range(file, 0, 5, data).unwrap(), b"hello");
+        assert_eq!(tree.read_range(file, 6, 100, data).unwrap(), b"world");
+        assert_eq!(tree.read_range(file, 11, 5, data).unwrap(), b"");
+        assert_eq!(tree.read_range(file, 999, 5, data).unwrap(), b"");
+        assert!(tree.read_range(dir, 0, 1, data).is_err());
+        assert!(tree.read_range(999, 0, 1, data).is_err());
+    }
+
+    #[test]
+    fn errno_mapping_covers_core_variants() {
+        assert_eq!(errno_to_fuser(StorWeaveError::QuotaExceeded), Errno::ENOSPC);
+        assert_eq!(errno_to_fuser(StorWeaveError::NotFound("x".into())), Errno::ENOENT);
+        assert_eq!(errno_to_fuser(StorWeaveError::Unsupported("x")), Errno::ENOTSUP);
+        assert_eq!(errno_to_fuser(StorWeaveError::Offline), Errno::EIO);
+    }
+}

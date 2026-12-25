@@ -1,0 +1,22 @@
+[package]
+name = "storweave-backend-gdrive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+storweave-core.workspace = true
+google-drive3 = "7"
+yup-oauth2 = "12"
+thiserror.workspace = true
+tokio.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+hyper-rustls = { version = "0.27", features = ["http2", "native-tokio"] }
+google-apis-common = { version = "8", features = ["yup-oauth2", "ring"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

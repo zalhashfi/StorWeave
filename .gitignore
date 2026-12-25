@@ -1,0 +1,5 @@
+# Local agent config & project-overlay skills — never commit
+.omp/
+
+# Build output
+target/
