@@ -1,0 +1,21 @@
+StorWeave
+Copyright (c) 2026 StorWeave contributors
+Licensed under the MIT License (see LICENSE).
+
+Third-party dependencies are used under their respective licenses. The direct
+dependencies (as of this writing) are:
+
+- fuser (MIT/Apache-2.0)
+- rusqlite (MIT)
+- tokio (MIT)
+- clap (MIT/Apache-2.0)
+- google-drive3 / google-apis-common (MIT/Apache-2.0)
+- yup-oauth2 (MIT/Apache-2.0)
+- hyper / hyper-rustls / hyper-util (MIT)
+- grammers-client / grammers-session / grammers-mtproto (MIT/Apache-2.0)
+- serde / serde_json (MIT/Apache-2.0)
+- thiserror (MIT/Apache-2.0)
+- unicode-normalization (MIT/Apache-2.0)
+
+Full license texts ship with each crate in the cargo registry
+(~/.cargo/registry/src/).

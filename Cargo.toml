@@ -36,3 +36,13 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
 fuser = "0.23"
 libc = "0.2"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+strip = true

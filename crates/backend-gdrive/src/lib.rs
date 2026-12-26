@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use google_drive3::api::FileList;
 use http_body_util::BodyExt;
-use google_drive3::DriveHub;
+
 use storweave_core::error::{classify_http, Retry, StorWeaveError};
 
 /// Bytes requested per Range read (1 MiB, matching the Teldra tuning note).
@@ -314,6 +314,7 @@ pub fn parse_range_header(value: &str) -> Result<(u64, u64), StorWeaveError> {
 // Re-export the crates the hub type mentions so callers do not need to depend
 // on them directly.
 pub use google_apis_common;
+pub use google_drive3::DriveHub;
 pub use hyper;
 pub use hyper_rustls;
 pub use hyper_util;
@@ -467,9 +468,173 @@ mod delta_tests {
     use super::*;
 
     #[test]
+    fn poll_outcome_maps_delta_and_410() {
+        let delta = Delta {
+            files: vec![ChangedFile {
+                id: "f1".into(),
+                name: None,
+                parent_id: None,
+                size: None,
+                mime: None,
+                trashed: false,
+                removed: false,
+                modified_at: None,
+            }],
+            new_start_page_token: Some("t2".into()),
+            next_page_token: None,
+        };
+        assert_eq!(
+            poll_outcome(Ok(delta)),
+            PollOutcome::Apply {
+                changed: vec!["f1".into()],
+                next_token: "t2".into()
+            }
+        );
+        assert_eq!(poll_outcome(Ok(Delta::default())), PollOutcome::Idle);
+        assert_eq!(
+            poll_outcome(Err(StorWeaveError::ResyncRequired)),
+            PollOutcome::FullResync
+        );
+        assert_eq!(
+            poll_outcome(Err(StorWeaveError::Transient("net".into()))),
+            PollOutcome::Idle
+        );
+    }
+
+    #[test]
     fn resync_detected_from_retry_policy() {
         assert!(is_resync_required(&StorWeaveError::ResyncRequired));
         assert!(!is_resync_required(&StorWeaveError::Transient("500".into())));
         assert!(!is_resync_required(&StorWeaveError::NotFound("x".into())));
     }
+}
+
+/// Metadata of one remote file, enough to build a `read_range` request
+/// without downloading the file first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFile {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: Option<String>,
+}
+
+/// Fetch the metadata for one file by id. `size` is 0 for folders or when the
+/// response omits it.
+pub async fn file_metadata<C>(
+    hub: &DriveHub<C>,
+    file_id: &str,
+) -> Result<RemoteFile, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let (_, file) = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.files()
+            .get(file_id)
+            .param("fields", "id,name,size,mimeType")
+            .doit()
+            .await
+            .map_err(map_google_error)
+    })
+    .await?;
+    let size = file
+        .size
+        .and_then(|s| u64::try_from(s).ok())
+        .ok_or_else(|| {
+            StorWeaveError::InvalidInput(format!("file {file_id} has no readable size"))
+        })?;
+    Ok(RemoteFile {
+        id: file.id.unwrap_or_else(|| file_id.to_string()),
+        name: file.name.unwrap_or_else(|| file_id.to_string()),
+        size,
+        mime: file.mime_type,
+    })
+}
+
+/// Fetch one block `[start, start+len)` of a remote file, clipping at `size`.
+pub async fn read_block<C>(
+    hub: &DriveHub<C>,
+    file_id: &str,
+    start: u64,
+    len: u64,
+) -> Result<Vec<u8>, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    read_range(hub, file_id, start, start + len - 1).await
+}
+
+/// Interval between Drive delta polls (ROADMAP M1: changes visible < 60s).
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What one poll of `changes.list` should do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    /// No changes: keep the same page token.
+    Idle,
+    /// Apply these changed file ids, then continue from `next_token`.
+    Apply { changed: Vec<String>, next_token: String },
+    /// `410 Gone`: full resync, keeping local state.
+    FullResync,
+}
+
+/// Decide what to do with one `changes.list` result. Transient failures are
+/// retried at the next interval (reported as `Idle`); `410` maps to
+/// [`PollOutcome::FullResync`].
+pub fn poll_outcome(result: Result<Delta, StorWeaveError>) -> PollOutcome {
+    match result {
+        Ok(delta) => {
+            let changed: Vec<String> = delta.files.into_iter().map(|f| f.id).collect();
+            if changed.is_empty() {
+                PollOutcome::Idle
+            } else {
+                PollOutcome::Apply {
+                    changed,
+                    next_token: delta.new_start_page_token.unwrap_or_default(),
+                }
+            }
+        }
+        Err(e) if is_resync_required(&e) => PollOutcome::FullResync,
+        Err(_) => PollOutcome::Idle,
+    }
+}
+
+/// Poll `changes.list` every [`SYNC_INTERVAL`] until `shutdown` resolves.
+/// `on_outcome` receives each decision; on `410` the token is re-anchored
+/// with a fresh `startPageToken` and local state is left untouched.
+pub async fn run_delta_loop<C, F, S>(
+    hub: &DriveHub<C>,
+    start_token: String,
+    mut shutdown: S,
+    mut on_outcome: F,
+) -> Result<(), StorWeaveError>
+where
+    C: google_apis_common::Connector,
+    F: FnMut(PollOutcome),
+    S: Future<Output = ()> + Unpin,
+{
+    let mut token = start_token;
+    loop {
+        let outcome = poll_outcome(list_changes(hub, &token).await);
+        match &outcome {
+            PollOutcome::Apply { next_token, .. } if !next_token.is_empty() => {
+                token = next_token.clone();
+            }
+            PollOutcome::FullResync => {
+                if let Ok(fresh) = fetch_start_page_token(hub).await {
+                    token = fresh;
+                }
+            }
+            _ => {}
+        }
+        on_outcome(outcome);
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep(SYNC_INTERVAL) => {}
+        }
+    }
+    Ok(())
 }

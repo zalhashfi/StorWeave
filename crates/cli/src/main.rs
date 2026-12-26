@@ -44,6 +44,9 @@ enum Command {
         /// Telegram channel username.
         #[arg(long)]
         tg_channel: Option<String>,
+        /// Telegram message id of the document to expose.
+        #[arg(long)]
+        tg_message: Option<i32>,
         /// Telegram api id (env `TG_API_ID`).
         #[arg(long, env = "TG_API_ID")]
         tg_api_id: Option<i32>,
@@ -107,6 +110,7 @@ fn main() -> std::process::ExitCode {
             gdrive_secret,
             tg_session,
             tg_channel,
+            tg_message,
             tg_api_id,
             tg_api_hash,
             lru_inodes,
@@ -120,6 +124,7 @@ fn main() -> std::process::ExitCode {
                 gdrive_secret,
                 tg_session,
                 tg_channel,
+                tg_message,
                 tg_api_id,
                 tg_api_hash,
                 lru_inodes,

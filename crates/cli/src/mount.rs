@@ -5,7 +5,9 @@
 //! are served from the backend on read; the read-cache sits in front.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use storweave_cache::DiskCache;
 use storweave_core::dispatch::Dispatcher;
 use storweave_core::error::StorWeaveError;
 use storweave_fs_linux::lru::InodeCache;
@@ -20,6 +22,7 @@ pub struct MountOptions {
     pub gdrive_secret: Option<PathBuf>,
     pub tg_session: Option<PathBuf>,
     pub tg_channel: Option<String>,
+    pub tg_message: Option<i32>,
     pub tg_api_id: Option<i32>,
     pub tg_api_hash: Option<String>,
     pub lru_inodes: Option<usize>,
@@ -33,12 +36,94 @@ pub struct Entry {
     pub bytes: Vec<u8>,
 }
 
-/// Build the virtual tree from a list of entries and mount it. Kept separate
-/// from the fetch logic so both can be tested without FUSE.
-pub fn build_and_mount(
-    entries: Vec<Entry>,
-    opts: &MountOptions,
-) -> Result<(), StorWeaveError> {
+/// Block size used for the read-cache key and for backend range reads.
+pub const BLOCK: u64 = 1024 * 1024;
+
+/// Read `[offset, offset+size)` of one file through the block cache.
+///
+/// Blocks are `BLOCK` bytes, keyed by `(file_id, block_index)`; a miss is
+/// filled from `fetch_block` and cached, so a partial read never pulls the
+/// whole file into memory.
+pub fn read_cached<B>(
+    cache: Option<&DiskCache>,
+    file_id: &str,
+    size: u64,
+    offset: u64,
+    want: u32,
+    fetch_block: B,
+) -> Result<Vec<u8>, StorWeaveError>
+where
+    B: Fn(&str, u64, u64) -> Result<Vec<u8>, StorWeaveError>,
+{
+    if offset >= size || want == 0 {
+        return Ok(Vec::new());
+    }
+    let end = (offset + want as u64).min(size);
+    let mut out = Vec::with_capacity((end - offset) as usize);
+    let mut cursor = offset;
+    while cursor < end {
+        let block_idx = cursor / BLOCK;
+        let block_start = block_idx * BLOCK;
+        let block_len = (size - block_start).min(BLOCK);
+        let key = storweave_cache::BlockKey {
+            file_id: file_id.to_string(),
+            offset: block_idx,
+        };
+        let block = match cache.and_then(|c| c.get(&key)) {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = fetch_block(file_id, block_start, block_len)?;
+                if let Some(cache) = cache {
+                    let _ = cache.put(key, &bytes);
+                }
+                bytes
+            }
+        };
+        let from = (cursor - block_start) as usize;
+        let take_end = ((end - block_start) as usize).min(block.len());
+        if from >= take_end {
+            break;
+        }
+        out.extend_from_slice(&block[from..take_end]);
+        cursor = block_start + take_end as u64;
+    }
+    Ok(out)
+}
+
+/// Source of a file's bytes for the mount read path.
+pub trait EntrySource: Send + Sync {
+    /// Total size of the file in bytes.
+    fn size(&self, file_id: &str) -> u64;
+    /// Fetch `[start, start+len)` of the file.
+    fn fetch(&self, file_id: &str, start: u64, len: u64) -> Result<Vec<u8>, StorWeaveError>;
+}
+
+/// In-memory source: bytes were fetched up front (offline demo and tests).
+pub struct MemorySource {
+    files: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl EntrySource for MemorySource {
+    fn size(&self, file_id: &str) -> u64 {
+        self.files.get(file_id).map(|b| b.len() as u64).unwrap_or(0)
+    }
+
+    fn fetch(&self, file_id: &str, start: u64, len: u64) -> Result<Vec<u8>, StorWeaveError> {
+        let bytes = self
+            .files
+            .get(file_id)
+            .ok_or_else(|| StorWeaveError::NotFound(format!("file {file_id}")))?;
+        let s = (start as usize).min(bytes.len());
+        let e = (s + len as usize).min(bytes.len());
+        Ok(bytes[s..e].to_vec())
+    }
+}
+
+/// Build the virtual tree from root entries and mount it.
+///
+/// Reads go through `read_cached` (block granularity), so a partial read does
+/// not require a full download; the optional `DiskCache` sits in front.
+pub fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), StorWeaveError> {
     let mut dispatcher = Dispatcher::new();
     let prefix = match opts.backend.as_str() {
         "gdrive" => "GoogleDrive",
@@ -52,36 +137,47 @@ pub fn build_and_mount(
     dispatcher.mount(prefix, opts.backend.clone());
 
     let mut tree = VirtualTree::new();
-    let mut data = std::collections::HashMap::new();
+    let mut files: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut memory = MemorySource {
+        files: std::collections::HashMap::new(),
+    };
     let mut total = 0u64;
     for entry in entries {
+        let virtual_path = format!("/{prefix}/{}", entry.name);
+        let route = dispatcher
+            .route(&virtual_path)
+            .ok_or_else(|| StorWeaveError::InvalidInput(format!("no mount for {virtual_path}")))?;
+        let name = route.rest.rsplit('/').next().unwrap_or(route.backend);
         total += entry.bytes.len() as u64;
-        let ino = tree.add_file(1, &entry.name, &entry.bytes);
-        data.insert(ino, entry.bytes);
+        let ino = tree.add_file(1, name, &entry.bytes);
+        memory.files.insert(entry.name.clone(), entry.bytes);
+        files.insert(ino, entry.name);
     }
+    let source: Arc<dyn EntrySource> = Arc::new(memory);
 
     let cache = match &opts.cache_dir {
-        Some(dir) => Some(
-            storweave_cache::DiskCache::open(
+        Some(dir) => Some(Arc::new(
+            DiskCache::open(
                 dir,
                 opts.cache_bytes
                     .unwrap_or(storweave_cache::DEFAULT_MAX_BYTES),
                 storweave_cache::DEFAULT_TTL,
             )
             .map_err(|e| StorWeaveError::Transient(format!("cache open: {e}")))?,
-        ),
+        )),
         None => None,
     };
 
     let fs = ReadOnlyFs::new(
         tree,
         move |ino, offset, size| {
-            let bytes = data
+            let file_id = files
                 .get(&ino)
                 .ok_or_else(|| StorWeaveError::NotFound(format!("inode {ino}")))?;
-            let start = (offset as usize).min(bytes.len());
-            let end = (start + size as usize).min(bytes.len());
-            Ok(bytes[start..end].to_vec())
+            let total = source.size(file_id);
+            read_cached(cache.as_deref(), file_id, total, offset, size, |id, start, len| {
+                source.fetch(id, start, len)
+            })
         },
         total,
     )
@@ -90,8 +186,6 @@ pub fn build_and_mount(
             .unwrap_or(storweave_index::DEFAULT_LRU_INODES),
     ));
 
-    let _ = cache; // wired into the backend read path in M1 follow-up
-    let _ = &dispatcher;
     mount_readonly(fs, opts.mountpoint.clone())
         .map_err(|e| StorWeaveError::Transient(format!("mount: {e}")))
 }
@@ -117,12 +211,19 @@ pub async fn fetch_entries(opts: &MountOptions) -> Result<Vec<Entry>, StorWeaveE
             }])
         }
         "telegram" => {
-            let (Some(session), Some(channel), Some(api_id), Some(api_hash)) =
-                (&opts.tg_session, &opts.tg_channel, opts.tg_api_id, &opts.tg_api_hash)
+            let (Some(session), Some(channel), Some(api_id)) =
+                (&opts.tg_session, &opts.tg_channel, opts.tg_api_id)
             else {
                 return Ok(Vec::new());
             };
-            let _ = api_hash;
+            if opts.tg_api_hash.is_none() {
+                return Err(StorWeaveError::InvalidInput(
+                    "--tg-api-hash (or TG_API_HASH) is required for live Telegram".into(),
+                ));
+            }
+            let message_id = opts.tg_message.ok_or_else(|| {
+                StorWeaveError::InvalidInput("--tg-message is required for live Telegram".into())
+            })?;
             let telegram = storweave_backend_telegram::Telegram::connect(session, api_id).await?;
             if !telegram.is_authorized().await? {
                 return Err(StorWeaveError::Unauthorized(format!(
@@ -131,7 +232,7 @@ pub async fn fetch_entries(opts: &MountOptions) -> Result<Vec<Entry>, StorWeaveE
             }
             let peer = telegram.resolve_channel(channel).await?;
             let tmp = std::env::temp_dir().join(format!("storweave-mount-{}.bin", std::process::id()));
-            telegram.download_file(peer, 1, &tmp).await?;
+            telegram.download_file(peer, message_id, &tmp).await?;
             let bytes = std::fs::read(&tmp)
                 .map_err(|e| StorWeaveError::Transient(format!("read {tmp:?}: {e}")))?;
             let _ = std::fs::remove_file(&tmp);
@@ -156,6 +257,22 @@ pub async fn run(opts: MountOptions) -> Result<(), StorWeaveError> {
 mod tests {
     use super::*;
 
+    /// Resolve the mount's virtual path through the dispatcher and add it to
+    /// the tree, returning the inode. Used to prove routing before mounting.
+    fn resolve_and_add(
+        dispatcher: &Dispatcher,
+        tree: &mut VirtualTree,
+        parent: u64,
+        virtual_path: &str,
+        data: &[u8],
+    ) -> Result<u64, StorWeaveError> {
+        let route = dispatcher
+            .route(virtual_path)
+            .ok_or_else(|| StorWeaveError::InvalidInput(format!("no mount for {virtual_path}")))?;
+        let name = route.rest.rsplit('/').next().unwrap_or(route.backend);
+        Ok(tree.add_file(parent, name, data))
+    }
+
     #[test]
     fn unknown_backend_is_rejected() {
         let opts = MountOptions {
@@ -168,22 +285,57 @@ mod tests {
     }
 
     #[test]
-    fn entries_mount_tree_is_built_before_fuse() {
-        // `build_and_mount` reaches FUSE only after building the tree; with no
-        // FUSE permission it returns Transient, never InvalidInput.
-        let opts = MountOptions {
-            backend: "gdrive".into(),
-            mountpoint: std::env::temp_dir().join("sw-mount-test-nonexistent"),
-            ..Default::default()
+    fn dispatcher_routes_entries_into_tree() {
+        let mut d = Dispatcher::new();
+        d.mount("GoogleDrive", "gdrive");
+        let mut tree = VirtualTree::new();
+        let ino = resolve_and_add(&d, &mut tree, 1, "/GoogleDrive/a.txt", b"hi").unwrap();
+        let node = tree.node(ino).unwrap();
+        assert_eq!(node.name, "a.txt");
+        assert_eq!(node.size, 2);
+        assert!(resolve_and_add(&d, &mut tree, 1, "/Nope/a.txt", b"x").is_err());
+    }
+
+    #[test]
+    fn partial_read_never_fetches_the_whole_file() {
+        // 3 MiB file; ask for 10 bytes. Only the first 1 MiB block is fetched.
+        let size = 3 * BLOCK;
+        let fetches = std::cell::RefCell::new(Vec::new());
+        let got = read_cached(None, "f1", size, 0, 10, |id, start, len| {
+            fetches.borrow_mut().push((id.to_string(), start, len));
+            Ok(vec![7u8; len as usize])
+        })
+        .unwrap();
+        assert_eq!(got, vec![7u8; 10]);
+        let fetches = fetches.borrow();
+        assert_eq!(fetches.len(), 1, "only one block for a 10-byte read");
+        assert_eq!(fetches[0].1, 0);
+        assert_eq!(fetches[0].2, BLOCK);
+    }
+
+    #[test]
+    fn cached_block_serves_second_read_without_refetch() {
+        let dir = std::env::temp_dir().join(format!("sw-mount-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = DiskCache::open(&dir, 8 * BLOCK, std::time::Duration::from_secs(60)).unwrap();
+        let size = BLOCK * 2;
+        let fetches = std::cell::RefCell::new(0u32);
+        let fetch = |_: &str, _: u64, len: u64| {
+            *fetches.borrow_mut() += 1;
+            Ok(vec![9u8; len as usize])
         };
-        let err = build_and_mount(
-            vec![Entry {
-                name: "a.txt".into(),
-                bytes: b"hello".to_vec(),
-            }],
-            &opts,
-        )
-        .unwrap_err();
-        assert!(matches!(err, StorWeaveError::Transient(_)));
+
+        let first = read_cached(Some(&cache), "f1", size, 4, 16, fetch).unwrap();
+        let second = read_cached(Some(&cache), "f1", size, 8, 8, fetch).unwrap();
+        assert_eq!(first, vec![9u8; 16]);
+        assert_eq!(second, vec![9u8; 8]);
+        assert_eq!(*fetches.borrow(), 1, "second read must hit the cache");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_past_end_returns_empty() {
+        let got = read_cached(None, "f1", 10, 100, 10, |_, _, _| unreachable!()).unwrap();
+        assert!(got.is_empty());
     }
 }

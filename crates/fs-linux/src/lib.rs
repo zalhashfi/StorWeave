@@ -226,6 +226,13 @@ where
         match self.tree.lookup(parent.into(), &name.to_string_lossy()) {
             Some(ino) => {
                 let node = self.tree.node(ino).expect("lookup returned a missing node");
+                self.inodes.insert(crate::lru::CachedNode {
+                    ino: node.ino,
+                    parent: node.parent,
+                    path: node.name.clone(),
+                    size: node.size,
+                    is_dir: node.kind == NodeKind::Dir,
+                });
                 reply.entry(&TTL, &attr(node), Generation(0));
             }
             None => reply.error(Errno::ENOENT),
@@ -233,7 +240,10 @@ where
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.tree.node(ino.into()) {
+        let ino = u64::from(ino);
+        // LRU hit refreshes recency; miss falls through to the authoritative tree.
+        let _hit = self.inodes.get(ino);
+        match self.tree.node(ino) {
             Some(node) => reply.attr(&TTL, &attr(node)),
             None => reply.error(Errno::ENOENT),
         }
