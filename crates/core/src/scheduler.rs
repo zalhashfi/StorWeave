@@ -43,6 +43,17 @@ impl Scheduler {
         sem.clone().acquire_owned().await
     }
 
+    /// Non-blocking acquire for sync callbacks (FUSE read): returns `None`
+    /// when the lane is saturated instead of blocking or re-entering a
+    /// runtime.
+    pub fn try_acquire(&self, lane: Lane) -> Option<OwnedSemaphorePermit> {
+        let sem = match lane {
+            Lane::Interactive => &self.interactive,
+            Lane::Background => &self.background,
+        };
+        sem.clone().try_acquire_owned().ok()
+    }
+
     /// Number of currently available slots in a lane (for diagnostics/tests).
     pub fn available(&self, lane: Lane) -> usize {
         match lane {

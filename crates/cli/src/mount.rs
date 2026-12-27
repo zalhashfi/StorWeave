@@ -120,23 +120,16 @@ impl EntrySource for MemorySource {
     }
 }
 
-/// Take a scheduler slot from a sync context (the FUSE read callback).
-/// Inside a Tokio runtime this blocks on the current handle (the callback
-/// runs on a dedicated FUSE thread, never on a Tokio worker); outside one it
-/// builds a tiny runtime to await the permit.
+/// Take a scheduler slot from the sync FUSE callback. Never blocks and never
+/// re-enters a runtime: `try_acquire` only, so a saturated lane fails fast
+/// instead of panicking with "cannot start a runtime from within a runtime".
 fn acquire_sync(
     scheduler: &Scheduler,
     lane: Lane,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle.block_on(async { scheduler.acquire(lane).await.ok() }),
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .ok()?;
-            rt.block_on(async { scheduler.acquire(lane).await.ok() })
-        }
-    }
+) -> Result<tokio::sync::OwnedSemaphorePermit, StorWeaveError> {
+    scheduler
+        .try_acquire(lane)
+        .ok_or_else(|| StorWeaveError::Transient(format!("{lane:?} lane saturated")))
 }
 
 /// Build the virtual tree from root entries and mount it.
@@ -194,7 +187,7 @@ pub fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), S
     let fs = ReadOnlyFs::new(
         tree,
         move |ino, offset, size| {
-            let _permit = acquire_sync(&scheduler, Lane::Interactive);
+            let _permit = acquire_sync(&scheduler, Lane::Interactive)?;
             let file_id = files
                 .get(&ino)
                 .ok_or_else(|| StorWeaveError::NotFound(format!("inode {ino}")))?;
@@ -339,6 +332,26 @@ mod tests {
             .ok_or_else(|| StorWeaveError::InvalidInput(format!("no mount for {virtual_path}")))?;
         let name = route.rest.rsplit('/').next().unwrap_or(route.backend);
         Ok(tree.add_file(parent, name, data))
+    }
+
+
+    #[tokio::test]
+    async fn read_callback_does_not_panic_inside_runtime() {
+        // Reproduces the FUSE read path: the closure runs while a Tokio
+        // runtime context is active on this thread. Must not panic.
+        let scheduler = Scheduler::new(2, 1);
+        let permit = acquire_sync(&scheduler, Lane::Interactive);
+        assert!(permit.is_ok(), "interactive lane has free slots");
+        drop(permit);
+
+        // Saturate the interactive lane, then confirm the failure is an error,
+        // not a panic.
+        let a = acquire_sync(&scheduler, Lane::Interactive).unwrap();
+        let b = acquire_sync(&scheduler, Lane::Interactive).unwrap();
+        let err = acquire_sync(&scheduler, Lane::Interactive).unwrap_err();
+        assert!(matches!(err, StorWeaveError::Transient(_)));
+        drop((a, b));
+        assert!(acquire_sync(&scheduler, Lane::Interactive).is_ok());
     }
 
     #[test]
