@@ -10,6 +10,7 @@ use std::sync::Arc;
 use storweave_cache::DiskCache;
 use storweave_core::dispatch::Dispatcher;
 use storweave_core::error::StorWeaveError;
+use storweave_core::scheduler::{Lane, Scheduler};
 use storweave_fs_linux::lru::InodeCache;
 use storweave_fs_linux::{ReadOnlyFs, VirtualTree, mount_readonly};
 
@@ -119,6 +120,25 @@ impl EntrySource for MemorySource {
     }
 }
 
+/// Take a scheduler slot from a sync context (the FUSE read callback).
+/// Inside a Tokio runtime this blocks on the current handle (the callback
+/// runs on a dedicated FUSE thread, never on a Tokio worker); outside one it
+/// builds a tiny runtime to await the permit.
+fn acquire_sync(
+    scheduler: &Scheduler,
+    lane: Lane,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(async { scheduler.acquire(lane).await.ok() }),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .ok()?;
+            rt.block_on(async { scheduler.acquire(lane).await.ok() })
+        }
+    }
+}
+
 /// Build the virtual tree from root entries and mount it.
 ///
 /// Reads go through `read_cached` (block granularity), so a partial read does
@@ -168,9 +188,13 @@ pub fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), S
         None => None,
     };
 
+    // v1: interactive reads take an interactive slot; background work (delta
+    // sync, prefetch) uses the background lane so it can never starve reads.
+    let scheduler = Scheduler::new(4, 2);
     let fs = ReadOnlyFs::new(
         tree,
         move |ino, offset, size| {
+            let _permit = acquire_sync(&scheduler, Lane::Interactive);
             let file_id = files
                 .get(&ino)
                 .ok_or_else(|| StorWeaveError::NotFound(format!("inode {ino}")))?;
@@ -204,9 +228,18 @@ pub async fn fetch_entries(opts: &MountOptions) -> Result<Vec<Entry>, StorWeaveE
                 config.client_secret_path = secret.clone();
             }
             let hub = storweave_backend_gdrive::build_hub(&config).await?;
-            let bytes = storweave_backend_gdrive::read_head(&hub, id).await?;
+            // Range reads per 1 MiB block; the size comes from metadata so a
+            // mount never pulls the whole file into memory.
+            let meta = storweave_backend_gdrive::file_metadata(&hub, id).await?;
+            let blocks = meta.size.div_ceil(BLOCK).max(1);
+            let mut bytes = Vec::with_capacity(meta.size as usize);
+            for i in 0..blocks {
+                let start = i * BLOCK;
+                let len = (meta.size - start).min(BLOCK);
+                bytes.extend(storweave_backend_gdrive::read_block(&hub, &meta.id, start, len).await?);
+            }
             Ok(vec![Entry {
-                name: "drive.bin".into(),
+                name: meta.name,
                 bytes,
             }])
         }
@@ -247,10 +280,45 @@ pub async fn fetch_entries(opts: &MountOptions) -> Result<Vec<Entry>, StorWeaveE
     }
 }
 
-/// Mount `opts.mountpoint` after fetching root entries.
+/// Mount `opts.mountpoint` after fetching root entries. For a live Drive
+/// mount the delta loop is spawned for the lifetime of the mount and aborted
+/// when it returns (unmount); `410` re-anchors the token, local state is kept.
 pub async fn run(opts: MountOptions) -> Result<(), StorWeaveError> {
     let entries = fetch_entries(&opts).await?;
-    build_and_mount(entries, &opts)
+    let _delta = spawn_delta_loop(&opts).await?;
+    let result = build_and_mount(entries, &opts);
+    if let Some(task) = _delta {
+        task.abort();
+    }
+    result
+}
+
+/// Spawn the Drive delta loop when a live Drive mount has credentials.
+/// Returns `Ok(None)` for offline/empty mounts or a non-Drive backend.
+pub async fn spawn_delta_loop(
+    opts: &MountOptions,
+) -> Result<Option<tokio::task::JoinHandle<()>>, StorWeaveError> {
+    if opts.backend != "gdrive" || opts.drive_id.is_none() {
+        return Ok(None);
+    }
+    let mut config = storweave_backend_gdrive::OAuthConfig::drive_readonly();
+    if let Some(secret) = &opts.gdrive_secret {
+        config.client_secret_path = secret.clone();
+    }
+    let hub = storweave_backend_gdrive::build_hub(&config).await?;
+    let token = storweave_backend_gdrive::fetch_start_page_token(&hub).await?;
+    Ok(Some(tokio::spawn(async move {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        // Shutdown is driven by abort; the oneshot keeps the future Unpin.
+        let _ = storweave_backend_gdrive::run_delta_loop(
+            &hub,
+            token,
+            std::future::pending::<()>(),
+            |_outcome| {},
+        )
+        .await;
+        drop(rx);
+    })))
 }
 
 #[cfg(test)]

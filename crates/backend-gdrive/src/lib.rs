@@ -61,7 +61,11 @@ pub struct Quota {
 /// Build an authenticated Drive hub using the installed (desktop) OAuth flow.
 /// `yup-oauth2` persists the refresh token to `token_cache_path`; the file is
 /// created by the library, so we do not copy or print it.
-pub async fn build_hub(config: &OAuthConfig) -> Result<DriveHub<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>>, StorWeaveError> {
+pub type DriveHubT = DriveHub<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+>;
+
+pub async fn build_hub(config: &OAuthConfig) -> Result<DriveHubT, StorWeaveError> {
     let secret = yup_oauth2::read_application_secret(&config.client_secret_path)
         .await
         .map_err(|e| StorWeaveError::Unauthorized(format!("oauth client secret: {e}")))?;

@@ -3,3 +3,9 @@
 
 # Build output
 target/
+
+# Agent rule files (local only)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.github/copilot-instructions.md
