@@ -1,18 +1,24 @@
 //! `mount`: expose one backend as a read-only FUSE tree at `--mountpoint`.
 //!
-//! `--backend gdrive` (or `telegram`) selects the root of the tree; children
-//! are listed once at mount time (the delta refresher is M1 follow-up). Files
-//! are served from the backend on read; the read-cache sits in front.
+//! `--backend gdrive` (or `telegram`) selects the root of the tree. File bytes
+//! are fetched lazily: the tree holds names and sizes only, and each read goes
+//! through the block cache to a sync→async bridge (one worker task owns the
+//! backend client). The Drive delta loop mutates the shared tree so remote
+//! changes to mounted files appear without remounting.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use storweave_backend_gdrive::ChangedFile;
 use storweave_cache::DiskCache;
 use storweave_core::dispatch::Dispatcher;
 use storweave_core::error::StorWeaveError;
 use storweave_core::scheduler::{Lane, Scheduler};
 use storweave_fs_linux::lru::InodeCache;
 use storweave_fs_linux::{ReadOnlyFs, VirtualTree, mount_readonly};
+
+use crate::bridge::{BlockBridge, FetchRequest};
 
 /// Options for `storweave mount`.
 #[derive(Default)]
@@ -31,10 +37,13 @@ pub struct MountOptions {
     pub cache_bytes: Option<u64>,
 }
 
-/// Root-level entries of one backend as `(name, bytes)`.
+/// One root-level entry: the backend file id, its display name and its size.
+/// No bytes are held in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    pub file_id: String,
     pub name: String,
-    pub bytes: Vec<u8>,
+    pub size: u64,
 }
 
 /// Block size used for the read-cache key and for backend range reads.
@@ -91,52 +100,82 @@ where
     Ok(out)
 }
 
-/// Source of a file's bytes for the mount read path.
-pub trait EntrySource: Send + Sync {
-    /// Total size of the file in bytes.
-    fn size(&self, file_id: &str) -> u64;
-    /// Fetch `[start, start+len)` of the file.
-    fn fetch(&self, file_id: &str, start: u64, len: u64) -> Result<Vec<u8>, StorWeaveError>;
+/// State shared between the FUSE read path and the delta loop.
+pub struct Shared {
+    pub tree: Arc<RwLock<VirtualTree>>,
+    /// inode → backend file id
+    pub by_ino: RwLock<HashMap<u64, String>>,
+    /// backend file id → inode
+    pub by_id: RwLock<HashMap<String, u64>>,
 }
 
-/// In-memory source: bytes were fetched up front (offline demo and tests).
-pub struct MemorySource {
-    files: std::collections::HashMap<String, Vec<u8>>,
-}
-
-impl EntrySource for MemorySource {
-    fn size(&self, file_id: &str) -> u64 {
-        self.files.get(file_id).map(|b| b.len() as u64).unwrap_or(0)
+impl Shared {
+    pub fn new(tree: Arc<RwLock<VirtualTree>>) -> Self {
+        Self {
+            tree,
+            by_ino: RwLock::new(HashMap::new()),
+            by_id: RwLock::new(HashMap::new()),
+        }
     }
 
-    fn fetch(&self, file_id: &str, start: u64, len: u64) -> Result<Vec<u8>, StorWeaveError> {
-        let bytes = self
-            .files
-            .get(file_id)
-            .ok_or_else(|| StorWeaveError::NotFound(format!("file {file_id}")))?;
-        let s = (start as usize).min(bytes.len());
-        let e = (s + len as usize).min(bytes.len());
-        Ok(bytes[s..e].to_vec())
+    /// Insert or update a mounted file under root, keeping the inode stable.
+    pub fn upsert(&self, file_id: &str, name: &str, size: u64) -> u64 {
+        let ino = {
+            let mut tree = self.tree.write().expect("tree lock");
+            tree.upsert_file(1, name, size)
+        };
+        self.by_ino
+            .write()
+            .expect("by_ino")
+            .insert(ino, file_id.to_string());
+        self.by_id
+            .write()
+            .expect("by_id")
+            .insert(file_id.to_string(), ino);
+        ino
     }
-}
 
-/// Take a scheduler slot from the sync FUSE callback. Never blocks and never
-/// re-enters a runtime: `try_acquire` only, so a saturated lane fails fast
-/// instead of panicking with "cannot start a runtime from within a runtime".
-fn acquire_sync(
-    scheduler: &Scheduler,
-    lane: Lane,
-) -> Result<tokio::sync::OwnedSemaphorePermit, StorWeaveError> {
-    scheduler
-        .try_acquire(lane)
-        .ok_or_else(|| StorWeaveError::Transient(format!("{lane:?} lane saturated")))
+    /// Apply one delta batch to the mounted files. Changes to files that are
+    /// not part of this mount are ignored; removals/trash remove the node.
+    pub fn apply_delta(&self, changed: &[ChangedFile]) {
+        for change in changed {
+            let Some(ino) = self.by_id.read().expect("by_id").get(&change.id).copied() else {
+                continue;
+            };
+            if change.removed || change.trashed {
+                self.tree.write().expect("tree lock").remove(ino);
+                self.by_ino.write().expect("by_ino").remove(&ino);
+                self.by_id.write().expect("by_id").remove(&change.id);
+                continue;
+            }
+            let size = change.size.and_then(|s| u64::try_from(s).ok()).unwrap_or(0);
+            let name = change.name.clone().or_else(|| {
+                let tree = self.tree.read().expect("tree lock");
+                tree.node(ino).map(|n| n.name.clone())
+            });
+            if let Some(name) = name {
+                // In-place update keeps the inode (open handles stay valid)
+                // even when the file was renamed remotely.
+                self.tree
+                    .write()
+                    .expect("tree lock")
+                    .update_file(ino, &name, size);
+            }
+        }
+    }
 }
 
 /// Build the virtual tree from root entries and mount it.
 ///
-/// Reads go through `read_cached` (block granularity), so a partial read does
-/// not require a full download; the optional `DiskCache` sits in front.
-pub async fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), StorWeaveError> {
+/// Reads go through `read_cached` (block granularity) to the bridge worker;
+/// the optional `DiskCache` sits in front. `shared.tree` is shared so a delta
+/// refresher can upsert/remove nodes while the mount is live.
+pub async fn build_and_mount(
+    entries: Vec<Entry>,
+    bridge: BlockBridge,
+    shared: Arc<Shared>,
+    opts: &MountOptions,
+) -> Result<(), StorWeaveError> {
     let mut dispatcher = Dispatcher::new();
     let prefix = match opts.backend.as_str() {
         "gdrive" => "GoogleDrive",
@@ -149,24 +188,16 @@ pub async fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result
     };
     dispatcher.mount(prefix, opts.backend.clone());
 
-    let mut tree = VirtualTree::new();
-    let mut files: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
-    let mut memory = MemorySource {
-        files: std::collections::HashMap::new(),
-    };
     let mut total = 0u64;
-    for entry in entries {
+    for entry in &entries {
         let virtual_path = format!("/{prefix}/{}", entry.name);
-        let route = dispatcher
-            .route(&virtual_path)
-            .ok_or_else(|| StorWeaveError::InvalidInput(format!("no mount for {virtual_path}")))?;
+        let route = dispatcher.route(&virtual_path).ok_or_else(|| {
+            StorWeaveError::InvalidInput(format!("no mount for {virtual_path}"))
+        })?;
         let name = route.rest.rsplit('/').next().unwrap_or(route.backend);
-        total += entry.bytes.len() as u64;
-        let ino = tree.add_file(1, name, &entry.bytes);
-        memory.files.insert(entry.name.clone(), entry.bytes);
-        files.insert(ino, entry.name);
+        total += entry.size;
+        shared.upsert(&entry.file_id, name, entry.size);
     }
-    let source: Arc<dyn EntrySource> = Arc::new(memory);
 
     let cache = match &opts.cache_dir {
         Some(dir) => Some(Arc::new(
@@ -181,20 +212,32 @@ pub async fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result
         None => None,
     };
 
-    // v1: interactive reads take an interactive slot; background work (delta
-    // sync, prefetch) uses the background lane so it can never starve reads.
-    let scheduler = Scheduler::new(4, 2);
-    let fs = ReadOnlyFs::new(
-        tree,
+    let read_shared = Arc::clone(&shared);
+    let fs = ReadOnlyFs::new_shared(
+        Arc::clone(&shared.tree),
         move |ino, offset, size| {
-            let _permit = acquire_sync(&scheduler, Lane::Interactive)?;
-            let file_id = files
+            let file_id = read_shared
+                .by_ino
+                .read()
+                .expect("by_ino")
                 .get(&ino)
+                .cloned()
                 .ok_or_else(|| StorWeaveError::NotFound(format!("inode {ino}")))?;
-            let total = source.size(file_id);
-            read_cached(cache.as_deref(), file_id, total, offset, size, |id, start, len| {
-                source.fetch(id, start, len)
-            })
+            let total = read_shared
+                .tree
+                .read()
+                .expect("tree lock")
+                .node(ino)
+                .map(|n| n.size)
+                .unwrap_or(0);
+            read_cached(
+                cache.as_deref(),
+                &file_id,
+                total,
+                offset,
+                size,
+                |id, start, len| bridge.fetch(id, start, len),
+            )
         },
         total,
     )
@@ -208,79 +251,104 @@ pub async fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result
         .map_err(|e| StorWeaveError::Transient(format!("mount: {e}")))
 }
 
-/// Fetch the root entries for the selected backend. Live backends are used
-/// when their credentials are supplied; otherwise an empty tree is returned
-/// (the mount still works, just empty).
-pub async fn fetch_entries(opts: &MountOptions) -> Result<Vec<Entry>, StorWeaveError> {
-    match opts.backend.as_str() {
-        "gdrive" => {
-            let Some(id) = &opts.drive_id else {
-                return Ok(Vec::new());
-            };
-            let mut config = storweave_backend_gdrive::OAuthConfig::drive_readonly();
-            if let Some(secret) = &opts.gdrive_secret {
-                config.client_secret_path = secret.clone();
-            }
-            let hub = storweave_backend_gdrive::build_hub(&config).await?;
-            // Range reads per 1 MiB block; the size comes from metadata so a
-            // mount never pulls the whole file into memory.
-            let meta = storweave_backend_gdrive::file_metadata(&hub, id).await?;
-            let blocks = meta.size.div_ceil(BLOCK).max(1);
-            let mut bytes = Vec::with_capacity(meta.size as usize);
-            for i in 0..blocks {
-                let start = i * BLOCK;
-                let len = (meta.size - start).min(BLOCK);
-                bytes.extend(storweave_backend_gdrive::read_block(&hub, &meta.id, start, len).await?);
-            }
-            Ok(vec![Entry {
-                name: meta.name,
-                bytes,
-            }])
-        }
-        "telegram" => {
-            let (Some(session), Some(channel), Some(api_id)) =
-                (&opts.tg_session, &opts.tg_channel, opts.tg_api_id)
-            else {
-                return Ok(Vec::new());
-            };
-            if opts.tg_api_hash.is_none() {
-                return Err(StorWeaveError::InvalidInput(
-                    "--tg-api-hash (or TG_API_HASH) is required for live Telegram".into(),
-                ));
-            }
-            let message_id = opts.tg_message.ok_or_else(|| {
-                StorWeaveError::InvalidInput("--tg-message is required for live Telegram".into())
-            })?;
-            let telegram = storweave_backend_telegram::Telegram::connect(session, api_id).await?;
-            if !telegram.is_authorized().await? {
-                return Err(StorWeaveError::Unauthorized(format!(
-                    "telegram session {session:?} is not signed in"
-                )));
-            }
-            let peer = telegram.resolve_channel(channel).await?;
-            let tmp = std::env::temp_dir().join(format!("storweave-mount-{}.bin", std::process::id()));
-            telegram.download_file(peer, message_id, &tmp).await?;
-            let bytes = std::fs::read(&tmp)
-                .map_err(|e| StorWeaveError::Transient(format!("read {tmp:?}: {e}")))?;
-            let _ = std::fs::remove_file(&tmp);
-            Ok(vec![Entry {
-                name: "telegram.bin".into(),
-                bytes,
-            }])
-        }
-        other => Err(StorWeaveError::InvalidInput(format!(
-            "unknown backend {other:?} (expected gdrive|telegram)"
-        ))),
+/// Build a live Drive bridge worker plus the metadata needed for the tree.
+async fn drive_live(
+    opts: &MountOptions,
+) -> Result<(Vec<Entry>, BlockBridge, Option<String>), StorWeaveError> {
+    let Some(id) = &opts.drive_id else {
+        return Ok((Vec::new(), empty_bridge(), None));
+    };
+    let mut config = storweave_backend_gdrive::OAuthConfig::drive_readonly();
+    if let Some(secret) = &opts.gdrive_secret {
+        config.client_secret_path = secret.clone();
     }
+    let hub = storweave_backend_gdrive::build_hub(&config).await?;
+    // `startPageToken` is taken BEFORE any listing so the delta loop can
+    // resume from the first consistent point (DRV-04).
+    let token = storweave_backend_gdrive::fetch_start_page_token(&hub).await?;
+    let meta = storweave_backend_gdrive::file_metadata(&hub, id).await?;
+    let entries = vec![Entry {
+        file_id: meta.id.clone(),
+        name: meta.name.clone(),
+        size: meta.size,
+    }];
+    let bridge = BlockBridge::spawn(Scheduler::new(4, 2), move |req: FetchRequest| {
+        let hub = hub.clone();
+        async move {
+            storweave_backend_gdrive::read_block(&hub, &req.file_id, req.start, req.len).await
+        }
+    });
+    Ok((entries, bridge, Some(token)))
 }
 
-/// Mount `opts.mountpoint` after fetching root entries. For a live Drive
-/// mount the delta loop is spawned for the lifetime of the mount and aborted
-/// when it returns (unmount); `410` re-anchors the token, local state is kept.
+/// Build a live Telegram bridge worker plus metadata (no full download).
+async fn telegram_live(
+    opts: &MountOptions,
+) -> Result<(Vec<Entry>, BlockBridge), StorWeaveError> {
+    let (Some(session), Some(channel), Some(api_id)) =
+        (&opts.tg_session, &opts.tg_channel, opts.tg_api_id)
+    else {
+        return Ok((Vec::new(), empty_bridge()));
+    };
+    if opts.tg_api_hash.is_none() {
+        return Err(StorWeaveError::InvalidInput(
+            "--tg-api-hash (or TG_API_HASH) is required for live Telegram".into(),
+        ));
+    }
+    let message_id = opts.tg_message.ok_or_else(|| {
+        StorWeaveError::InvalidInput("--tg-message is required for live Telegram".into())
+    })?;
+    let telegram = storweave_backend_telegram::Telegram::connect(session, api_id).await?;
+    if !telegram.is_authorized().await? {
+        return Err(StorWeaveError::Unauthorized(format!(
+            "telegram session {session:?} is not signed in"
+        )));
+    }
+    let peer = telegram.resolve_channel(channel).await?;
+    let (name, size) = telegram.document_info(peer, message_id).await?;
+    let entries = vec![Entry {
+        file_id: message_id.to_string(),
+        name,
+        size,
+    }];
+    let telegram = Arc::new(telegram);
+    let bridge = BlockBridge::spawn(Scheduler::new(4, 2), move |req: FetchRequest| {
+        let telegram = Arc::clone(&telegram);
+        async move {
+            let id: i32 = req
+                .file_id
+                .parse()
+                .map_err(|_| StorWeaveError::InvalidInput(format!("message id {}", req.file_id)))?;
+            telegram.download_range(peer, id, req.start, req.len).await
+        }
+    });
+    Ok((entries, bridge))
+}
+
+fn empty_bridge() -> BlockBridge {
+    BlockBridge::spawn(Scheduler::new(1, 1), |_req| async { Ok(Vec::new()) })
+}
+
+/// Mount `opts.mountpoint`. A live Drive mount also runs the delta loop for
+/// the lifetime of the mount; it mutates the shared tree on `Apply` and
+/// re-anchors the token on `410`, and is aborted when the mount returns.
 pub async fn run(opts: MountOptions) -> Result<(), StorWeaveError> {
-    let entries = fetch_entries(&opts).await?;
-    let _delta = spawn_delta_loop(&opts).await?;
-    let result = build_and_mount(entries, &opts).await;
+    let tree = Arc::new(RwLock::new(VirtualTree::new()));
+    let shared = Arc::new(Shared::new(tree));
+    let (entries, bridge, token) = match opts.backend.as_str() {
+        "gdrive" => drive_live(&opts).await?,
+        "telegram" => {
+            let (entries, bridge) = telegram_live(&opts).await?;
+            (entries, bridge, None)
+        }
+        other => {
+            return Err(StorWeaveError::InvalidInput(format!(
+                "unknown backend {other:?} (expected gdrive|telegram)"
+            )));
+        }
+    };
+    let _delta = spawn_delta_loop(&opts, token, Arc::clone(&shared)).await?;
+    let result = build_and_mount(entries, bridge, shared, &opts).await;
     if let Some(task) = _delta {
         task.abort();
     }
@@ -288,30 +356,37 @@ pub async fn run(opts: MountOptions) -> Result<(), StorWeaveError> {
 }
 
 /// Spawn the Drive delta loop when a live Drive mount has credentials.
-/// Returns `Ok(None)` for offline/empty mounts or a non-Drive backend.
+/// `Apply` mutates the shared tree for mounted files; `410` re-anchors the
+/// token and local state is kept.
 pub async fn spawn_delta_loop(
     opts: &MountOptions,
+    token: Option<String>,
+    shared: Arc<Shared>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, StorWeaveError> {
-    if opts.backend != "gdrive" || opts.drive_id.is_none() {
+    let (Some(token), true) = (token, opts.backend == "gdrive") else {
         return Ok(None);
-    }
+    };
     let mut config = storweave_backend_gdrive::OAuthConfig::drive_readonly();
     if let Some(secret) = &opts.gdrive_secret {
         config.client_secret_path = secret.clone();
     }
     let hub = storweave_backend_gdrive::build_hub(&config).await?;
-    let token = storweave_backend_gdrive::fetch_start_page_token(&hub).await?;
+    let scheduler = Scheduler::new(4, 2);
     Ok(Some(tokio::spawn(async move {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        // Shutdown is driven by abort; the oneshot keeps the future Unpin.
         let _ = storweave_backend_gdrive::run_delta_loop(
             &hub,
             token,
             std::future::pending::<()>(),
-            |_outcome| {},
+            |outcome| {
+                if let storweave_backend_gdrive::PollOutcome::Apply { changed, .. } = outcome {
+                    // Background lane: a delta refresh must never take an
+                    // interactive slot away from a read.
+                    let _permit = scheduler.try_acquire(Lane::Background);
+                    shared.apply_delta(&changed);
+                }
+            },
         )
         .await;
-        drop(rx);
     })))
 }
 
@@ -319,63 +394,51 @@ pub async fn spawn_delta_loop(
 mod tests {
     use super::*;
 
-    /// Resolve the mount's virtual path through the dispatcher and add it to
-    /// the tree, returning the inode. Used to prove routing before mounting.
-    fn resolve_and_add(
-        dispatcher: &Dispatcher,
-        tree: &mut VirtualTree,
-        parent: u64,
-        virtual_path: &str,
-        data: &[u8],
-    ) -> Result<u64, StorWeaveError> {
-        let route = dispatcher
-            .route(virtual_path)
-            .ok_or_else(|| StorWeaveError::InvalidInput(format!("no mount for {virtual_path}")))?;
-        let name = route.rest.rsplit('/').next().unwrap_or(route.backend);
-        Ok(tree.add_file(parent, name, data))
+    fn changed(id: &str, name: Option<&str>, size: Option<i64>, removed: bool) -> ChangedFile {
+        ChangedFile {
+            id: id.into(),
+            name: name.map(str::to_string),
+            parent_id: None,
+            size,
+            mime: None,
+            trashed: false,
+            removed,
+            modified_at: None,
+        }
     }
 
-
-    #[tokio::test]
-    async fn read_callback_does_not_panic_inside_runtime() {
-        // Reproduces the FUSE read path: the closure runs while a Tokio
-        // runtime context is active on this thread. Must not panic.
-        let scheduler = Scheduler::new(2, 1);
-        let permit = acquire_sync(&scheduler, Lane::Interactive);
-        assert!(permit.is_ok(), "interactive lane has free slots");
-        drop(permit);
-
-        // Saturate the interactive lane, then confirm the failure is an error,
-        // not a panic.
-        let a = acquire_sync(&scheduler, Lane::Interactive).unwrap();
-        let b = acquire_sync(&scheduler, Lane::Interactive).unwrap();
-        let err = acquire_sync(&scheduler, Lane::Interactive).unwrap_err();
-        assert!(matches!(err, StorWeaveError::Transient(_)));
-        drop((a, b));
-        assert!(acquire_sync(&scheduler, Lane::Interactive).is_ok());
-    }
-
-    #[tokio::test]
-    async fn unknown_backend_is_rejected() {
-        let opts = MountOptions {
-            backend: "dropbox".into(),
-            mountpoint: PathBuf::from("/tmp/x"),
-            ..Default::default()
-        };
-        let err = build_and_mount(Vec::new(), &opts).await.unwrap_err();
-        assert!(matches!(err, StorWeaveError::InvalidInput(_)));
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(Arc::new(RwLock::new(VirtualTree::new()))))
     }
 
     #[test]
-    fn dispatcher_routes_entries_into_tree() {
-        let mut d = Dispatcher::new();
-        d.mount("GoogleDrive", "gdrive");
-        let mut tree = VirtualTree::new();
-        let ino = resolve_and_add(&d, &mut tree, 1, "/GoogleDrive/a.txt", b"hi").unwrap();
-        let node = tree.node(ino).unwrap();
-        assert_eq!(node.name, "a.txt");
-        assert_eq!(node.size, 2);
-        assert!(resolve_and_add(&d, &mut tree, 1, "/Nope/a.txt", b"x").is_err());
+    fn apply_delta_updates_size_and_removes_mounted_file() {
+        let s = shared();
+        let ino = s.upsert("f1", "a.txt", 10);
+        s.apply_delta(&[changed("f1", Some("a.txt"), Some(42), false)]);
+        assert_eq!(s.tree.read().unwrap().node(ino).unwrap().size, 42);
+
+        s.apply_delta(&[changed("f1", None, None, true)]);
+        assert!(s.tree.read().unwrap().node(ino).is_none());
+        assert!(s.by_id.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn apply_delta_ignores_unmounted_files() {
+        let s = shared();
+        let ino = s.upsert("f1", "a.txt", 10);
+        s.apply_delta(&[changed("other", Some("b.txt"), Some(1), false)]);
+        assert_eq!(s.tree.read().unwrap().children(1), &[ino]);
+    }
+
+    #[test]
+    fn apply_delta_renames_keeps_inode() {
+        let s = shared();
+        let ino = s.upsert("f1", "old.txt", 10);
+        s.apply_delta(&[changed("f1", Some("new.txt"), Some(10), false)]);
+        let tree = s.tree.read().unwrap();
+        assert_eq!(tree.node(ino).unwrap().name, "new.txt");
+        assert_eq!(tree.lookup(1, "old.txt"), None);
     }
 
     #[test]
@@ -419,5 +482,31 @@ mod tests {
     fn read_past_end_returns_empty() {
         let got = read_cached(None, "f1", 10, 100, 10, |_, _, _| unreachable!()).unwrap();
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn dispatcher_routes_entries_into_tree() {
+        let mut d = Dispatcher::new();
+        d.mount("GoogleDrive", "gdrive");
+        let mut tree = VirtualTree::new();
+        let virtual_path = "/GoogleDrive/a.txt";
+        let route = d.route(virtual_path).unwrap();
+        let name = route.rest.rsplit('/').next().unwrap_or(route.backend);
+        let ino = tree.upsert_file(1, name, 2);
+        let node = tree.node(ino).unwrap();
+        assert_eq!(node.name, "a.txt");
+        assert_eq!(node.size, 2);
+        assert!(d.route("/Nope/a.txt").is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_backend_is_rejected() {
+        let opts = MountOptions {
+            backend: "dropbox".into(),
+            mountpoint: PathBuf::from("/tmp/x"),
+            ..Default::default()
+        };
+        let err = run(opts).await.unwrap_err();
+        assert!(matches!(err, StorWeaveError::InvalidInput(_)));
     }
 }

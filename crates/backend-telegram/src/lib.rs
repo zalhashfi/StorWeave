@@ -198,6 +198,96 @@ impl Telegram {
         Ok(message.id())
     }
 
+    /// Metadata of the document attached to `message_id`: file name and size.
+    /// Used to build a lazy `EntrySource` without downloading the file.
+    pub async fn document_info(
+        &self,
+        peer: PeerRef,
+        message_id: i32,
+    ) -> Result<(String, u64), StorWeaveError> {
+        let media = self.fetch_media(peer, message_id).await?;
+        let size = media.size().map(|s| s as u64).unwrap_or(0);
+        let name = match &media {
+            grammers_client::media::Media::Document(d) => d
+                .name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("telegram.bin")
+                .to_string(),
+            _ => "telegram.bin".to_string(),
+        };
+        Ok((name, size))
+    }
+
+    /// Fetch `[start, start+len)` of the document attached to `message_id`
+    /// without downloading the whole file. `chunk_size` is aligned to the
+    /// Telegram `upload.getFile` granularity (4 KiB), and `skip_chunks`
+    /// positions the iterator at `start`.
+    pub async fn download_range(
+        &self,
+        peer: PeerRef,
+        message_id: i32,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorWeaveError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let media = std::sync::Mutex::new(Some(self.fetch_media(peer, message_id).await?));
+        with_telegram_retry(
+            MAX_FLOOD_WAIT,
+            || async {
+                let media = media.lock().expect("media mutex").clone().expect("media refetched");
+                let ranges = align_read(start, len);
+                let mut out = Vec::with_capacity(len as usize);
+                for range in ranges {
+                    // `skip_chunks` advances by `limit * n`, so position the
+                    // iterator at 4 KiB granularity first, then widen the chunk.
+                    let mut download = self.client.iter_download(&media).chunk_size(ALIGN as i32);
+                    if range.offset > 0 {
+                        download = download.skip_chunks((range.offset / ALIGN) as i32);
+                    }
+                    let mut download = download.chunk_size(range.limit as i32);
+                    let mut chunk = Vec::with_capacity(range.limit as usize);
+                    while (chunk.len() as u64) < range.limit as u64 {
+                        match download.next().await {
+                            Ok(Some(part)) => chunk.extend_from_slice(&part),
+                            Ok(None) => break,
+                            Err(e) => return Err(map_invocation(e)),
+                        }
+                    }
+                    out.extend_from_slice(&trim_chunk(range, &chunk, start, len));
+                }
+                Ok(out)
+            },
+            || async {
+                *media.lock().expect("media mutex") = Some(self.fetch_media(peer, message_id).await?);
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Fetch the media attached to `message_id`.
+    async fn fetch_media(
+        &self,
+        peer: PeerRef,
+        message_id: i32,
+    ) -> Result<grammers_client::media::Media, StorWeaveError> {
+        let messages = self
+            .client
+            .get_messages_by_id(peer, &[message_id])
+            .await
+            .map_err(map_invocation)?;
+        let message = messages
+            .into_iter()
+            .flatten()
+            .next()
+            .ok_or_else(|| StorWeaveError::NotFound(format!("message {message_id}")))?;
+        message
+            .media()
+            .ok_or_else(|| StorWeaveError::NotFound("message has no media".into()))
+    }
+
     /// Download the document attached to `message_id` back to `out`.
     pub async fn download_file(
         &self,
@@ -207,21 +297,7 @@ impl Telegram {
     ) -> Result<(), StorWeaveError> {
         use tokio::io::AsyncWriteExt;
 
-        let fetch_media = || async {
-            let messages = self
-                .client
-                .get_messages_by_id(peer, &[message_id])
-                .await
-                .map_err(map_invocation)?;
-            let message = messages
-                .into_iter()
-                .flatten()
-                .next()
-                .ok_or_else(|| StorWeaveError::NotFound(format!("message {message_id}")))?;
-            message
-                .media()
-                .ok_or_else(|| StorWeaveError::NotFound("message has no media".into()))
-        };
+        let fetch_media = || async { self.fetch_media(peer, message_id).await };
 
         // The media reference is captured per attempt; `FILE_REFERENCE_EXPIRED`
         // triggers a fresh `get_messages_by_id` before the next attempt.

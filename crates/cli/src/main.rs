@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use storweave_core::error::StorWeaveError;
 
+mod bridge;
 mod mount;
 mod spike;
 
@@ -24,7 +25,7 @@ enum Command {
         db: PathBuf,
     },
     /// Mount a read-only FUSE tree for one backend (gdrive|telegram) at
-    /// `--mountpoint`; root entries are fetched once at mount time.
+    /// `--mountpoint`; bytes are read lazily per block through the cache.
     Mount {
         /// Backend to mount: `gdrive` or `telegram`.
         #[arg(long)]

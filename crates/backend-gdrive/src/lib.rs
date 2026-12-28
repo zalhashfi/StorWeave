@@ -473,24 +473,25 @@ mod delta_tests {
 
     #[test]
     fn poll_outcome_maps_delta_and_410() {
+        let changed_file = ChangedFile {
+            id: "f1".into(),
+            name: Some("a.txt".into()),
+            parent_id: None,
+            size: Some(7),
+            mime: None,
+            trashed: false,
+            removed: false,
+            modified_at: None,
+        };
         let delta = Delta {
-            files: vec![ChangedFile {
-                id: "f1".into(),
-                name: None,
-                parent_id: None,
-                size: None,
-                mime: None,
-                trashed: false,
-                removed: false,
-                modified_at: None,
-            }],
+            files: vec![changed_file.clone()],
             new_start_page_token: Some("t2".into()),
             next_page_token: None,
         };
         assert_eq!(
             poll_outcome(Ok(delta)),
             PollOutcome::Apply {
-                changed: vec!["f1".into()],
+                changed: vec![changed_file],
                 next_token: "t2".into()
             }
         );
@@ -579,8 +580,11 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 pub enum PollOutcome {
     /// No changes: keep the same page token.
     Idle,
-    /// Apply these changed file ids, then continue from `next_token`.
-    Apply { changed: Vec<String>, next_token: String },
+    /// Apply these changed files, then continue from `next_token`.
+    Apply {
+        changed: Vec<ChangedFile>,
+        next_token: String,
+    },
     /// `410 Gone`: full resync, keeping local state.
     FullResync,
 }
@@ -591,12 +595,11 @@ pub enum PollOutcome {
 pub fn poll_outcome(result: Result<Delta, StorWeaveError>) -> PollOutcome {
     match result {
         Ok(delta) => {
-            let changed: Vec<String> = delta.files.into_iter().map(|f| f.id).collect();
-            if changed.is_empty() {
+            if delta.files.is_empty() {
                 PollOutcome::Idle
             } else {
                 PollOutcome::Apply {
-                    changed,
+                    changed: delta.files,
                     next_token: delta.new_start_page_token.unwrap_or_default(),
                 }
             }

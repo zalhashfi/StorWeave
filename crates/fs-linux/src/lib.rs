@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod lru;
@@ -86,6 +87,11 @@ impl VirtualTree {
 
     /// Add a file under `parent`. Returns its inode.
     pub fn add_file(&mut self, parent: u64, name: &str, data: &[u8]) -> u64 {
+        self.add_file_size(parent, name, data.len() as u64)
+    }
+
+    /// Add a file whose bytes are not held in memory (lazy backend source).
+    pub fn add_file_size(&mut self, parent: u64, name: &str, size: u64) -> u64 {
         let ino = self.next_ino;
         self.next_ino += 1;
         let node = Node {
@@ -93,12 +99,65 @@ impl VirtualTree {
             parent,
             name: name.to_string(),
             kind: NodeKind::File,
-            size: data.len() as u64,
+            size,
             mtime: SystemTime::now(),
         };
         self.nodes.insert(ino, node);
         self.children.entry(parent).or_default().push(ino);
         ino
+    }
+
+    /// Insert or update a file by name under `parent`. Keeps the existing
+    /// inode when the name is unchanged, so open file handles stay valid
+    /// across a delta refresh.
+    pub fn upsert_file(&mut self, parent: u64, name: &str, size: u64) -> u64 {
+        if let Some(ino) = self.lookup(parent, name) {
+            if let Some(node) = self.nodes.get_mut(&ino) {
+                node.size = size;
+                node.mtime = SystemTime::now();
+            }
+            return ino;
+        }
+        self.add_file_size(parent, name, size)
+    }
+
+    /// Update an existing file's name and size in place (delta refresh keeps
+    /// the inode stable so open handles stay valid).
+    pub fn update_file(&mut self, ino: u64, name: &str, size: u64) -> bool {
+        let Some(node) = self.nodes.get_mut(&ino) else {
+            return false;
+        };
+        if node.kind != NodeKind::File {
+            return false;
+        }
+        node.name = name.to_string();
+        node.size = size;
+        node.mtime = SystemTime::now();
+        true
+    }
+
+    /// Remove `ino` and any descendants. Returns true when something existed.
+    pub fn remove(&mut self, ino: u64) -> bool {
+        if ino == ROOT {
+            return false;
+        }
+        let Some(node) = self.nodes.get(&ino) else {
+            return false;
+        };
+        let parent = node.parent;
+        let mut stack = vec![ino];
+        while let Some(cur) = stack.pop() {
+            if let Some(n) = self.nodes.remove(&cur) {
+                if let Some(kids) = self.children.remove(&cur) {
+                    stack.extend(kids);
+                }
+                if let Some(siblings) = self.children.get_mut(&parent) {
+                    siblings.retain(|&c| c != cur);
+                }
+                let _ = n;
+            }
+        }
+        true
     }
 
     pub fn node(&self, ino: u64) -> Option<&Node> {
@@ -177,7 +236,7 @@ fn attr(node: &Node) -> FileAttr {
 /// closure keyed by inode so the same adapter serves both the in-memory spike
 /// and the CLI demo (where data comes from a backend).
 pub struct ReadOnlyFs<F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync> {
-    pub tree: VirtualTree,
+    pub tree: Arc<RwLock<VirtualTree>>,
     pub read: F,
     pub total_bytes: u64,
     pub inodes: lru::InodeCache,
@@ -188,6 +247,12 @@ where
     F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync,
 {
     pub fn new(tree: VirtualTree, read: F, total_bytes: u64) -> Self {
+        Self::new_shared(Arc::new(RwLock::new(tree)), read, total_bytes)
+    }
+
+    /// Wrap an already-shared tree so a delta refresher can mutate it while
+    /// the mount serves reads.
+    pub fn new_shared(tree: Arc<RwLock<VirtualTree>>, read: F, total_bytes: u64) -> Self {
         Self {
             tree,
             read,
@@ -212,7 +277,8 @@ where
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match self.tree.node(parent.into()) {
+        let tree = self.tree.read().expect("tree lock");
+        match tree.node(parent.into()) {
             Some(node) if node.kind != NodeKind::Dir => {
                 reply.error(Errno::ENOTDIR);
                 return;
@@ -223,9 +289,9 @@ where
             }
             Some(_) => {}
         }
-        match self.tree.lookup(parent.into(), &name.to_string_lossy()) {
+        match tree.lookup(parent.into(), &name.to_string_lossy()) {
             Some(ino) => {
-                let node = self.tree.node(ino).expect("lookup returned a missing node");
+                let node = tree.node(ino).expect("lookup returned a missing node");
                 self.inodes.insert(crate::lru::CachedNode {
                     ino: node.ino,
                     parent: node.parent,
@@ -243,7 +309,8 @@ where
         let ino = u64::from(ino);
         // LRU hit refreshes recency; miss falls through to the authoritative tree.
         let _hit = self.inodes.get(ino);
-        match self.tree.node(ino) {
+        let tree = self.tree.read().expect("tree lock");
+        match tree.node(ino) {
             Some(node) => reply.attr(&TTL, &attr(node)),
             None => reply.error(Errno::ENOENT),
         }
@@ -257,7 +324,8 @@ where
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        match self.tree.node(ino.into()) {
+        let tree = self.tree.read().expect("tree lock");
+        match tree.node(ino.into()) {
             Some(node) if node.kind == NodeKind::File => {
                 if _flags.acc_mode() != fuser::OpenAccMode::O_RDONLY {
                     reply.error(Errno::EROFS);
@@ -282,19 +350,23 @@ where
         reply: ReplyData,
     ) {
         let ino = u64::from(ino);
-        let Some(node) = self.tree.node(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+        let (kind, file_size) = {
+            let tree = self.tree.read().expect("tree lock");
+            let Some(node) = tree.node(ino) else {
+                reply.error(Errno::ENOENT);
+                return;
+            };
+            (node.kind, node.size)
         };
-        if node.kind != NodeKind::File {
+        if kind != NodeKind::File {
             reply.error(Errno::EISDIR);
             return;
         }
-        if offset >= node.size {
+        if offset >= file_size {
             reply.data(&[]);
             return;
         }
-        let want = size.min((node.size - offset).min(u32::MAX as u64) as u32);
+        let want = size.min((file_size - offset).min(u32::MAX as u64) as u32);
         match (self.read)(ino, offset, want) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(errno_to_fuser(e)),
@@ -310,7 +382,8 @@ where
         mut reply: ReplyDirectory,
     ) {
         let ino = u64::from(ino);
-        let Some(node) = self.tree.node(ino) else {
+        let tree = self.tree.read().expect("tree lock");
+        let Some(node) = tree.node(ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
@@ -323,8 +396,8 @@ where
             (ino, FileType::Directory, ".".into()),
             (node.parent, FileType::Directory, "..".into()),
         ];
-        for &child in self.tree.children(ino) {
-            if let Some(c) = self.tree.node(child) {
+        for &child in tree.children(ino) {
+            if let Some(c) = tree.node(child) {
                 let kind = match c.kind {
                     NodeKind::File => FileType::RegularFile,
                     NodeKind::Dir => FileType::Directory,
@@ -548,6 +621,25 @@ mod tests {
         assert_eq!(tree.read_range(file, 999, 5, data).unwrap(), b"");
         assert!(tree.read_range(dir, 0, 1, data).is_err());
         assert!(tree.read_range(999, 0, 1, data).is_err());
+    }
+
+    #[test]
+    fn upsert_keeps_inode_and_remove_prunes_subtree() {
+        let mut tree = VirtualTree::new();
+        let dir = tree.add_dir(ROOT, "d");
+        let f = tree.add_file_size(dir, "a", 10);
+        assert_eq!(tree.upsert_file(dir, "a", 20), f, "upsert keeps the inode");
+        assert_eq!(tree.node(f).unwrap().size, 20);
+        let f2 = tree.upsert_file(dir, "b", 5);
+        assert_ne!(f2, f);
+        assert_eq!(tree.children(dir).len(), 2);
+
+        assert!(tree.remove(dir));
+        assert!(tree.node(dir).is_none());
+        assert!(tree.node(f).is_none(), "descendants go with the directory");
+        assert!(tree.node(f2).is_none());
+        assert!(tree.children(ROOT).is_empty());
+        assert!(!tree.remove(ROOT), "root cannot be removed");
     }
 
     #[test]
