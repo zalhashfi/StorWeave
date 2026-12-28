@@ -23,7 +23,12 @@ pub fn migrate(conn: &mut Connection, path: &Path) -> Result<(), IndexError> {
     backup_if_exists(path, current)?;
 
     let tx = conn.transaction()?;
-    tx.execute_batch(include_str!("schema_v1.sql"))?;
+    if current < 1 {
+        tx.execute_batch(include_str!("schema_v1.sql"))?;
+    }
+    if current < 2 {
+        tx.execute_batch(include_str!("schema_v2.sql"))?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())

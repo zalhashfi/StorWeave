@@ -35,6 +35,8 @@ pub struct MountOptions {
     pub lru_inodes: Option<usize>,
     pub cache_dir: Option<PathBuf>,
     pub cache_bytes: Option<u64>,
+    pub writable: bool,
+    pub db: Option<PathBuf>,
 }
 
 /// One root-level entry: the backend file id, its display name and its size.
@@ -246,9 +248,72 @@ pub async fn build_and_mount(
             .unwrap_or(storweave_index::DEFAULT_LRU_INODES),
     ));
 
+    let fs = if opts.writable {
+        let db = opts.db.clone().ok_or_else(|| {
+            StorWeaveError::InvalidInput("--db is required with --writable".into())
+        })?;
+        let index = storweave_index::Index::open(&db, 2)
+            .map_err(|e| StorWeaveError::Transient(format!("open index: {e}")))?;
+        let hook = write_hook(Arc::clone(&shared), index);
+        fs.with_write_hook(hook)
+    } else {
+        fs
+    };
+
     mount_readonly(fs, opts.mountpoint.clone())
         .await
         .map_err(|e| StorWeaveError::Transient(format!("mount: {e}")))
+}
+
+/// Build the write hook: translate each FUSE mutation into a durable
+/// `write_ops` row before the caller sees success. Uploads happen later.
+pub fn write_hook(
+    shared: Arc<Shared>,
+    index: storweave_index::Index,
+) -> storweave_fs_linux::WriteHook {
+    use storweave_fs_linux::WriteEvent;
+    Arc::new(move |event: WriteEvent| {
+        let writer = index.writer().clone();
+        let (op, ino, parent, name, offset, size) = match &event {
+            WriteEvent::Create { ino, parent, name } => {
+                ("create", *ino, Some(*parent), Some(name.clone()), None, None)
+            }
+            WriteEvent::Write { ino, offset, len } => {
+                ("write", *ino, None, None, Some(*offset), Some(*len))
+            }
+            WriteEvent::Truncate { ino, size } => ("write", *ino, None, None, Some(0), Some(*size)),
+            WriteEvent::Rename {
+                ino,
+                newparent,
+                newname,
+            } => ("rename", *ino, Some(*newparent), Some(newname.clone()), None, None),
+            WriteEvent::Unlink { ino, parent, name } => {
+                ("unlink", *ino, Some(*parent), Some(name.clone()), None, None)
+            }
+            WriteEvent::Mkdir { ino, parent, name } => {
+                ("mkdir", *ino, Some(*parent), Some(name.clone()), None, None)
+            }
+            WriteEvent::Rmdir { ino, parent, name } => {
+                ("rmdir", *ino, Some(*parent), Some(name.clone()), None, None)
+            }
+        };
+        let file_id = shared
+            .by_ino
+            .read()
+            .expect("by_ino")
+            .get(&ino)
+            .cloned()
+            .unwrap_or_else(|| format!("local-{ino}"));
+        let op = storweave_index::WriteOp {
+            op: op.to_string(),
+            file_id,
+            parent: parent.map(|p| p.to_string()),
+            name,
+            offset,
+            size,
+        };
+        op.enqueue(&writer);
+    })
 }
 
 /// Build a live Drive bridge worker plus the metadata needed for the tree.
@@ -497,6 +562,38 @@ mod tests {
         assert_eq!(node.name, "a.txt");
         assert_eq!(node.size, 2);
         assert!(d.route("/Nope/a.txt").is_none());
+    }
+
+    #[test]
+    fn write_hook_persists_ops_in_order_and_marks_done() {
+        let dir = std::env::temp_dir().join(format!("sw-writehook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = storweave_index::Index::open(dir.join("i.db"), 1).unwrap();
+        let s = shared();
+        let ino = s.upsert("f1", "a.txt", 4);
+        let hook = write_hook(Arc::clone(&s), index.clone());
+        hook(storweave_fs_linux::WriteEvent::Write {
+            ino,
+            offset: 0,
+            len: 4,
+        });
+        hook(storweave_fs_linux::WriteEvent::Rename {
+            ino,
+            newparent: 1,
+            newname: "b.txt".into(),
+        });
+        let pending = storweave_index::WriteOp::pending(index.reader());
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].1.op, "write");
+        assert_eq!(pending[0].1.file_id, "f1");
+        assert_eq!(pending[0].1.offset, Some(0));
+        assert_eq!(pending[0].1.size, Some(4));
+        assert_eq!(pending[1].1.op, "rename");
+        assert_eq!(pending[1].1.name.as_deref(), Some("b.txt"));
+        storweave_index::WriteOp::mark_done(index.writer(), pending[0].0);
+        assert_eq!(storweave_index::WriteOp::pending(index.reader()).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

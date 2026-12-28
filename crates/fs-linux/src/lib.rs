@@ -2,7 +2,7 @@
 //! map, proving mount/getattr/readdir/open/read/statfs and the clean `ENOTSUP`
 //! rejection of the POSIX operations the Archive/Media profile does not support.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
@@ -122,18 +122,87 @@ impl VirtualTree {
     }
 
     /// Update an existing file's name and size in place (delta refresh keeps
-    /// the inode stable so open handles stay valid).
+    /// the inode stable so open handles stay valid). If another node under
+    /// the same parent already holds `name`, that node is removed so names
+    /// stay unique within a directory.
     pub fn update_file(&mut self, ino: u64, name: &str, size: u64) -> bool {
+        let Some(parent) = self
+            .nodes
+            .get(&ino)
+            .and_then(|n| (n.kind == NodeKind::File).then_some(n.parent))
+        else {
+            return false;
+        };
+        let collide = self.children(parent).iter().copied().find(|&c| {
+            c != ino && self.nodes.get(&c).is_some_and(|n| n.name == name)
+        });
+        if let Some(old) = collide {
+            self.remove(old);
+        }
+        match self.nodes.get_mut(&ino) {
+            Some(node) => {
+                node.name = name.to_string();
+                node.size = size;
+                node.mtime = SystemTime::now();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Move `ino` to `newparent` under `newname`, replacing an existing entry
+    /// with that name. Returns false when `ino` or `newparent` is missing, or
+    /// when moving a directory into its own subtree.
+    pub fn rename(&mut self, ino: u64, newparent: u64, newname: &str) -> bool {
+        if ino == ROOT || !self.nodes.contains_key(&ino) {
+            return false;
+        }
+        match self.nodes.get(&newparent) {
+            Some(n) if n.kind == NodeKind::Dir => {}
+            _ => return false,
+        }
+        // Refuse to move a directory into itself or one of its descendants.
+        let mut cursor = newparent;
+        while cursor != ROOT {
+            if cursor == ino {
+                return false;
+            }
+            let Some(n) = self.nodes.get(&cursor) else {
+                break;
+            };
+            cursor = n.parent;
+        }
+        if let Some(existing) = self.lookup(newparent, newname) {
+            if existing != ino {
+                self.remove(existing);
+            }
+        }
         let Some(node) = self.nodes.get_mut(&ino) else {
             return false;
         };
-        if node.kind != NodeKind::File {
-            return false;
+        let oldparent = node.parent;
+        if oldparent != newparent {
+            if let Some(siblings) = self.children.get_mut(&oldparent) {
+                siblings.retain(|&c| c != ino);
+            }
+            self.children.entry(newparent).or_default().push(ino);
+            node.parent = newparent;
         }
-        node.name = name.to_string();
-        node.size = size;
+        node.name = newname.to_string();
         node.mtime = SystemTime::now();
         true
+    }
+
+    /// Truncate or extend a file to `size`.
+    pub fn set_size(&mut self, ino: u64, size: u64) -> bool {
+        match self.nodes.get_mut(&ino) {
+            Some(n) if n.kind == NodeKind::File => {
+                n.size = size;
+                n.mtime = SystemTime::now();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Remove `ino` and any descendants. Returns true when something existed.
@@ -141,20 +210,18 @@ impl VirtualTree {
         if ino == ROOT {
             return false;
         }
-        let Some(node) = self.nodes.get(&ino) else {
+        if !self.nodes.contains_key(&ino) {
             return false;
-        };
-        let parent = node.parent;
+        }
         let mut stack = vec![ino];
         while let Some(cur) = stack.pop() {
             if let Some(n) = self.nodes.remove(&cur) {
                 if let Some(kids) = self.children.remove(&cur) {
                     stack.extend(kids);
                 }
-                if let Some(siblings) = self.children.get_mut(&parent) {
+                if let Some(siblings) = self.children.get_mut(&n.parent) {
                     siblings.retain(|&c| c != cur);
                 }
-                let _ = n;
             }
         }
         true
@@ -162,6 +229,10 @@ impl VirtualTree {
 
     pub fn node(&self, ino: u64) -> Option<&Node> {
         self.nodes.get(&ino)
+    }
+
+    pub fn node_mut(&mut self, ino: u64) -> Option<&mut Node> {
+        self.nodes.get_mut(&ino)
     }
 
     pub fn children(&self, ino: u64) -> &[u64] {
@@ -232,14 +303,37 @@ fn attr(node: &Node) -> FileAttr {
     }
 }
 
+/// One local mutation, reported to the write-back queue before the in-memory
+/// tree is updated. The hook is synchronous (FUSE callbacks are sync) and is
+/// expected to persist the op; the upload happens asynchronously later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteEvent {
+    Create { ino: u64, parent: u64, name: String },
+    Write { ino: u64, offset: u64, len: u64 },
+    Truncate { ino: u64, size: u64 },
+    Rename { ino: u64, newparent: u64, newname: String },
+    Unlink { ino: u64, parent: u64, name: String },
+    Mkdir { ino: u64, parent: u64, name: String },
+    Rmdir { ino: u64, parent: u64, name: String },
+}
+
+/// Persistence hook for local writes. `None` on the filesystem means the
+/// mount is read-only and every mutating operation fails with `EROFS`.
+pub type WriteHook = Arc<dyn Fn(WriteEvent) + Send + Sync>;
+
 /// Read-only FUSE adapter over a [`VirtualTree`]. Data bytes are supplied by a
 /// closure keyed by inode so the same adapter serves both the in-memory spike
-/// and the CLI demo (where data comes from a backend).
+/// and the CLI demo (where data comes from a backend). With a [`WriteHook`]
+/// attached the mount accepts local writes and queues them for upload.
 pub struct ReadOnlyFs<F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync> {
     pub tree: Arc<RwLock<VirtualTree>>,
     pub read: F,
     pub total_bytes: u64,
     pub inodes: lru::InodeCache,
+    pub write_hook: Option<WriteHook>,
+    /// Local bytes for files created or written through this mount. A file
+    /// whose bytes live here reads from here instead of the backend closure.
+    local_data: RwLock<HashMap<u64, Vec<u8>>>,
 }
 
 impl<F> ReadOnlyFs<F>
@@ -258,6 +352,25 @@ where
             read,
             total_bytes,
             inodes: lru::InodeCache::new(storweave_index::DEFAULT_LRU_INODES),
+            write_hook: None,
+            local_data: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Accept local writes and report them to `hook` (the write-back queue).
+    pub fn with_write_hook(mut self, hook: WriteHook) -> Self {
+        self.write_hook = Some(hook);
+        self
+    }
+
+    /// True when the mount accepts local writes.
+    fn writable(&self) -> bool {
+        self.write_hook.is_some()
+    }
+
+    fn notify(&self, event: WriteEvent) {
+        if let Some(hook) = &self.write_hook {
+            hook(event);
         }
     }
 
@@ -327,7 +440,8 @@ where
         let tree = self.tree.read().expect("tree lock");
         match tree.node(ino.into()) {
             Some(node) if node.kind == NodeKind::File => {
-                if _flags.acc_mode() != fuser::OpenAccMode::O_RDONLY {
+                let writable_open = _flags.acc_mode() != fuser::OpenAccMode::O_RDONLY;
+                if writable_open && !self.writable() {
                     reply.error(Errno::EROFS);
                 } else {
                     reply.opened(FileHandle(node.ino), FopenFlags::empty())
@@ -367,6 +481,12 @@ where
             return;
         }
         let want = size.min((file_size - offset).min(u32::MAX as u64) as u32);
+        if let Some(local) = self.local_data.read().expect("local data").get(&ino) {
+            let start = (offset as usize).min(local.len());
+            let end = (start + want as usize).min(local.len());
+            reply.data(&local[start..end]);
+            return;
+        }
         match (self.read)(ino, offset, want) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(errno_to_fuser(e)),
@@ -418,6 +538,44 @@ where
         reply.statfs(blocks, 0, 0, 0, 0, BLOCK_SIZE, 255, 0);
     }
 
+    fn setattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        changes: SetAttr,
+        _fh: Option<FileHandle>,
+        _kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        if changes.mode.is_some()
+            || changes.uid.is_some()
+            || changes.gid.is_some()
+            || changes.atime.is_some()
+            || changes.mtime.is_some()
+            || changes.ctime.is_some()
+        {
+            reply.error(Errno::ENOTSUP);
+            return;
+        }
+        let ino = u64::from(ino);
+        let mut tree = self.tree.write().expect("tree lock");
+        if let Some(size) = changes.size {
+            if !tree.set_size(ino, size) {
+                reply.error(Errno::ENOENT);
+                return;
+            }
+            self.notify(WriteEvent::Truncate { ino, size });
+        }
+        match tree.node(ino) {
+            Some(node) => reply.attr(&TTL, &attr(node)),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
     // --- Unsupported POSIX operations: fail with ENOTSUP, never emulate. ---
 
     fn link(
@@ -427,18 +585,6 @@ where
         _newparent: INodeNo,
         _newname: &OsStr,
         reply: ReplyEntry,
-    ) {
-        reply.error(Errno::ENOTSUP);
-    }
-
-    fn setattr(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _changes: SetAttr,
-        _fh: Option<FileHandle>,
-        _kill_suid_gid: bool,
-        reply: ReplyAttr,
     ) {
         reply.error(Errno::ENOTSUP);
     }
@@ -462,8 +608,8 @@ where
     fn create(
         &self,
         _req: &Request,
-        _parent: INodeNo,
-        _name: &OsStr,
+        parent: INodeNo,
+        name: &OsStr,
         _mode: fuser::Mode,
         _umask: fuser::Mode,
         _flags: OpenFlags,
@@ -472,58 +618,256 @@ where
         _security_contexts: &[fuser::SecurityContext<'_>],
         reply: fuser::ReplyCreate,
     ) {
-        reply.error(Errno::ENOTSUP);
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let parent = u64::from(parent);
+        let name = name.to_string_lossy().to_string();
+        let mut tree = self.tree.write().expect("tree lock");
+        if let Err(e) = check_parent(&tree, parent) {
+            reply.error(errno_to_fuser(e));
+            return;
+        }
+        if tree.lookup(parent, &name).is_some() {
+            reply.error(Errno::EEXIST);
+            return;
+        }
+        let ino = tree.add_file_size(parent, &name, 0);
+        self.local_data.write().expect("local data").insert(ino, Vec::new());
+        let node = tree.node(ino).expect("new node");
+        let attr = attr(node);
+        drop(tree);
+        self.notify(WriteEvent::Create {
+            ino,
+            parent,
+            name,
+        });
+        reply.created(&TTL, &attr, Generation(0), FileHandle(ino), FopenFlags::empty());
     }
 
     fn mkdir(
         &self,
         _req: &Request,
-        _parent: INodeNo,
-        _name: &OsStr,
+        parent: INodeNo,
+        name: &OsStr,
         _mode: fuser::Mode,
         _umask: fuser::Mode,
         _owner: fuser::Owner,
         _security_contexts: &[fuser::SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        reply.error(Errno::ENOTSUP);
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let parent = u64::from(parent);
+        let name = name.to_string_lossy().to_string();
+        let mut tree = self.tree.write().expect("tree lock");
+        if let Err(e) = check_parent(&tree, parent) {
+            reply.error(errno_to_fuser(e));
+            return;
+        }
+        if tree.lookup(parent, &name).is_some() {
+            reply.error(Errno::EEXIST);
+            return;
+        }
+        let ino = tree.add_dir(parent, &name);
+        let node = tree.node(ino).expect("new dir");
+        let attr = attr(node);
+        drop(tree);
+        self.notify(WriteEvent::Mkdir {
+            ino,
+            parent,
+            name,
+        });
+        reply.entry(&TTL, &attr, Generation(0));
     }
 
-    fn unlink(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: fuser::ReplyEmpty) {
-        reply.error(Errno::ENOTSUP);
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let parent = u64::from(parent);
+        let name = name.to_string_lossy().to_string();
+        let mut tree = self.tree.write().expect("tree lock");
+        let Some(ino) = tree.lookup(parent, &name) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match tree.node(ino).map(|n| n.kind) {
+            Some(NodeKind::File) => {}
+            Some(NodeKind::Dir) => {
+                reply.error(Errno::EISDIR);
+                return;
+            }
+            None => {
+                reply.error(Errno::ENOENT);
+                return;
+            }
+        }
+        tree.remove(ino);
+        self.local_data.write().expect("local data").remove(&ino);
+        drop(tree);
+        self.notify(WriteEvent::Unlink { ino, parent, name });
+        reply.ok();
     }
 
-    fn rmdir(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: fuser::ReplyEmpty) {
-        reply.error(Errno::ENOTSUP);
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let parent = u64::from(parent);
+        let name = name.to_string_lossy().to_string();
+        let mut tree = self.tree.write().expect("tree lock");
+        let Some(ino) = tree.lookup(parent, &name) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if tree.node(ino).map(|n| n.kind) != Some(NodeKind::Dir) {
+            reply.error(Errno::ENOTDIR);
+            return;
+        }
+        if !tree.children(ino).is_empty() {
+            reply.error(Errno::ENOTEMPTY);
+            return;
+        }
+        tree.remove(ino);
+        drop(tree);
+        self.notify(WriteEvent::Rmdir { ino, parent, name });
+        reply.ok();
     }
 
     fn rename(
         &self,
         _req: &Request,
-        _parent: INodeNo,
-        _name: &OsStr,
-        _newparent: INodeNo,
-        _newname: &OsStr,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
         _flags: fuser::RenameFlags,
         _owner: Option<fuser::Owner>,
         reply: fuser::ReplyEmpty,
     ) {
-        reply.error(Errno::ENOTSUP);
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let parent = u64::from(parent);
+        let newparent = u64::from(newparent);
+        let name = name.to_string_lossy().to_string();
+        let newname = newname.to_string_lossy().to_string();
+        let mut tree = self.tree.write().expect("tree lock");
+        let Some(ino) = tree.lookup(parent, &name) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if !tree.rename(ino, newparent, &newname) {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        drop(tree);
+        self.notify(WriteEvent::Rename {
+            ino,
+            newparent,
+            newname,
+        });
+        reply.ok();
     }
 
     fn write(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         _fh: FileHandle,
-        _offset: u64,
-        _data: &[u8],
+        offset: u64,
+        data: &[u8],
         _write_flags: fuser::WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<fuser::LockOwner>,
         reply: fuser::ReplyWrite,
     ) {
-        reply.error(Errno::ENOTSUP);
+        if !self.writable() {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        let ino = u64::from(ino);
+        let end = offset + data.len() as u64;
+        let size = {
+            let tree = self.tree.read().expect("tree lock");
+            match tree.node(ino) {
+                Some(n) if n.kind == NodeKind::File => n.size,
+                Some(_) => {
+                    reply.error(Errno::EISDIR);
+                    return;
+                }
+                None => {
+                    reply.error(Errno::ENOENT);
+                    return;
+                }
+            }
+        };
+        // First write to a remote-backed file: seed the local buffer from the
+        // read closure so untouched bytes are preserved. Done outside any lock.
+        let needs_seed = size > 0
+            && !self
+                .local_data
+                .read()
+                .expect("local data")
+                .contains_key(&ino);
+        if needs_seed {
+            let mut seed = Vec::new();
+            let mut cursor = 0u64;
+            while cursor < size {
+                let want = (size - cursor).min(u32::MAX as u64) as u32;
+                match (self.read)(ino, cursor, want) {
+                    Ok(chunk) if chunk.is_empty() => break,
+                    Ok(chunk) => {
+                        cursor += chunk.len() as u64;
+                        seed.extend_from_slice(&chunk);
+                    }
+                    Err(e) => {
+                        reply.error(errno_to_fuser(e));
+                        return;
+                    }
+                }
+            }
+            self.local_data
+                .write()
+                .expect("local data")
+                .insert(ino, seed);
+        }
+        {
+            // Lock order everywhere: local_data before tree (the read path
+            // reads local_data, releases it, then reads tree).
+            let mut local = self.local_data.write().expect("local data");
+            let buf = local.entry(ino).or_default();
+            if buf.len() < end as usize {
+                buf.resize(end as usize, 0);
+            }
+            buf[offset as usize..end as usize].copy_from_slice(data);
+            let mut tree = self.tree.write().expect("tree lock");
+            if let Some(node) = tree.node_mut(ino) {
+                node.size = node.size.max(end);
+                node.mtime = SystemTime::now();
+            }
+        }
+        self.notify(WriteEvent::Write {
+            ino,
+            offset,
+            len: data.len() as u64,
+        });
+        reply.written(data.len() as u32);
+    }
+}
+
+fn check_parent(tree: &VirtualTree, parent: u64) -> Result<(), StorWeaveError> {
+    match tree.node(parent) {
+        Some(n) if n.kind == NodeKind::Dir => Ok(()),
+        Some(_) => Err(StorWeaveError::InvalidInput("parent is not a directory".into())),
+        None => Err(StorWeaveError::NotFound(format!("parent inode {parent}"))),
     }
 }
 
@@ -547,6 +891,17 @@ pub fn mount_options() -> Config {
     config
 }
 
+/// Mount options for a writable mount (write-back queue attached).
+pub fn mount_options_rw() -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::RW,
+        MountOption::FSName("storweave".into()),
+        MountOption::DefaultPermissions,
+    ];
+    config
+}
+
 /// Mount `fs` at `mountpoint` and wait until it is unmounted. `SIGINT` and
 /// `SIGTERM` trigger a clean unmount (no stale mount left behind).
 ///
@@ -555,8 +910,23 @@ pub async fn mount_readonly<F>(fs: ReadOnlyFs<F>, mountpoint: PathBuf) -> io::Re
 where
     F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync + 'static,
 {
+    let writable = fs.writable();
+    mount_with(fs, mountpoint, writable).await
+}
+
+/// Mount `fs` at `mountpoint`, waiting for unmount. Writable mounts use `RW`
+/// mount options; read-only mounts use `RO`.
+pub async fn mount_with<F>(fs: ReadOnlyFs<F>, mountpoint: PathBuf, writable: bool) -> io::Result<()>
+where
+    F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + Send + Sync + 'static,
+{
     std::fs::create_dir_all(&mountpoint)?;
-    let session = fuser::spawn_mount(fs, &mountpoint, &mount_options())?;
+    let options = if writable {
+        mount_options_rw()
+    } else {
+        mount_options()
+    };
+    let session = fuser::spawn_mount(fs, &mountpoint, &options)?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -640,6 +1010,68 @@ mod tests {
         assert!(tree.node(f2).is_none());
         assert!(tree.children(ROOT).is_empty());
         assert!(!tree.remove(ROOT), "root cannot be removed");
+    }
+
+    #[test]
+    fn remove_prunes_nested_children_maps() {
+        let mut tree = VirtualTree::new();
+        let a = tree.add_dir(ROOT, "a");
+        let b = tree.add_dir(a, "b");
+        let f = tree.add_file_size(b, "f", 1);
+        assert!(tree.remove(a));
+        assert!(tree.node(a).is_none() && tree.node(b).is_none() && tree.node(f).is_none());
+        assert!(tree.children(ROOT).is_empty());
+        assert!(tree.children(a).is_empty() && tree.children(b).is_empty());
+    }
+
+    #[test]
+    fn update_file_resolves_name_collision_by_removing_old_node() {
+        let mut tree = VirtualTree::new();
+        let f1 = tree.add_file_size(ROOT, "a.txt", 1);
+        let f2 = tree.add_file_size(ROOT, "b.txt", 2);
+        assert!(tree.update_file(f2, "a.txt", 3));
+        assert_eq!(tree.lookup(ROOT, "a.txt"), Some(f2));
+        assert!(tree.node(f1).is_none(), "colliding old node is removed");
+        assert_eq!(tree.children(ROOT), &[f2]);
+        assert_eq!(tree.node(f2).unwrap().size, 3);
+    }
+
+    #[test]
+    fn rename_moves_and_rejects_cycles() {
+        let mut tree = VirtualTree::new();
+        let a = tree.add_dir(ROOT, "a");
+        let b = tree.add_dir(a, "b");
+        let f = tree.add_file_size(b, "f.txt", 3);
+        assert!(tree.rename(f, ROOT, "g.txt"));
+        assert_eq!(tree.lookup(ROOT, "g.txt"), Some(f));
+        assert!(tree.lookup(b, "f.txt").is_none());
+        assert!(tree.children(b).is_empty());
+
+        assert!(!tree.rename(a, b, "x"), "cannot move a dir into its own subtree");
+        assert!(!tree.rename(ROOT, ROOT, "x"), "root cannot move");
+        assert!(!tree.rename(f, 999, "x"), "missing parent");
+    }
+
+    #[test]
+    fn rename_replaces_existing_target() {
+        let mut tree = VirtualTree::new();
+        let a = tree.add_file_size(ROOT, "a", 1);
+        let b = tree.add_file_size(ROOT, "b", 2);
+        assert!(tree.rename(a, ROOT, "b"));
+        assert!(tree.node(b).is_none(), "target is replaced");
+        assert_eq!(tree.lookup(ROOT, "b"), Some(a));
+        assert_eq!(tree.children(ROOT), &[a]);
+    }
+
+    #[test]
+    fn set_size_truncates_files_only() {
+        let mut tree = VirtualTree::new();
+        let f = tree.add_file_size(ROOT, "f", 10);
+        let d = tree.add_dir(ROOT, "d");
+        assert!(tree.set_size(f, 3));
+        assert_eq!(tree.node(f).unwrap().size, 3);
+        assert!(!tree.set_size(d, 0));
+        assert!(!tree.set_size(999, 0));
     }
 
     #[test]

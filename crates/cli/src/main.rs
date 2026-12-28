@@ -63,6 +63,12 @@ enum Command {
         /// Read-cache budget in bytes (default 1 GiB).
         #[arg(long)]
         cache_bytes: Option<u64>,
+        /// Accept local writes and queue them in the SQLite write-back queue.
+        #[arg(long)]
+        writable: bool,
+        /// SQLite index holding the write-back queue (required with --writable).
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Mount a read-only FUSE demo tree with one Drive file and one Telegram
     /// file: local paths (offline) or a live Drive file id.
@@ -117,6 +123,8 @@ fn main() -> std::process::ExitCode {
             lru_inodes,
             cache_dir,
             cache_bytes,
+            writable,
+            db,
         } => {
             let options = mount::MountOptions {
                 backend,
@@ -131,6 +139,8 @@ fn main() -> std::process::ExitCode {
                 lru_inodes,
                 cache_dir,
                 cache_bytes,
+                writable,
+                db,
             };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

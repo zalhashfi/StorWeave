@@ -14,7 +14,7 @@ mod migrations;
 mod schema;
 
 /// Latest schema version known to this build.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 /// Default number of inode entries kept in RAM by the LRU cache.
 pub const DEFAULT_LRU_INODES: usize = 50_000;
@@ -40,6 +40,91 @@ impl Writer {
             }))
             .expect("writer thread is gone");
         reply_rx.await.expect("writer dropped the reply")
+    }
+
+    /// Blocking variant for sync callers (the FUSE callbacks). Do not call
+    /// this from inside a Tokio worker thread.
+    pub fn call_blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> T + Send + 'static,
+    ) -> T {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Box::new(move |conn| {
+                let _ = reply_tx.send(f(conn));
+            }))
+            .expect("writer thread is gone");
+        reply_rx.recv().expect("writer dropped the reply")
+    }
+}
+
+/// One queued local write, recorded before it is uploaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteOp {
+    pub op: String,
+    pub file_id: String,
+    pub parent: Option<String>,
+    pub name: Option<String>,
+    pub offset: Option<u64>,
+    pub size: Option<u64>,
+}
+
+impl WriteOp {
+    /// Persist this op as `pending`. Returns the row id.
+    pub fn enqueue(&self, writer: &Writer) -> i64 {
+        let op = self.clone();
+        writer.call_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO write_ops (op, file_id, parent, name, offset, size) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    op.op,
+                    op.file_id,
+                    op.parent,
+                    op.name,
+                    op.offset.map(|v| v as i64),
+                    op.size.map(|v| v as i64)
+                ],
+            )
+            .expect("insert write_ops");
+            conn.last_insert_rowid()
+        })
+    }
+
+    /// Pending ops in insertion order, oldest first.
+    pub fn pending(reader: &Reader) -> Vec<(i64, WriteOp)> {
+        reader.call(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, op, file_id, parent, name, offset, size \
+                     FROM write_ops WHERE state = 'pending' ORDER BY id",
+                )
+                .expect("prepare pending write_ops");
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        WriteOp {
+                            op: row.get(1)?,
+                            file_id: row.get(2)?,
+                            parent: row.get(3)?,
+                            name: row.get(4)?,
+                            offset: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                            size: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        },
+                    ))
+                })
+                .expect("query pending write_ops");
+            rows.map(Result::unwrap).collect()
+        })
+    }
+
+    /// Mark one op done (after the upload succeeded).
+    pub fn mark_done(writer: &Writer, id: i64) {
+        writer.call_blocking(move |conn| {
+            conn.execute("UPDATE write_ops SET state = 'done' WHERE id = ?1", [id])
+                .expect("mark write_op done");
+        });
     }
 }
 

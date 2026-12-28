@@ -237,27 +237,35 @@ impl Telegram {
             MAX_FLOOD_WAIT,
             || async {
                 let media = media.lock().expect("media mutex").clone().expect("media refetched");
-                let ranges = align_read(start, len);
-                let mut out = Vec::with_capacity(len as usize);
-                for range in ranges {
-                    // `skip_chunks` advances by `limit * n`, so position the
-                    // iterator at 4 KiB granularity first, then widen the chunk.
-                    let mut download = self.client.iter_download(&media).chunk_size(ALIGN as i32);
-                    if range.offset > 0 {
-                        download = download.skip_chunks((range.offset / ALIGN) as i32);
-                    }
-                    let mut download = download.chunk_size(range.limit as i32);
-                    let mut chunk = Vec::with_capacity(range.limit as usize);
-                    while (chunk.len() as u64) < range.limit as u64 {
-                        match download.next().await {
-                            Ok(Some(part)) => chunk.extend_from_slice(&part),
-                            Ok(None) => break,
-                            Err(e) => return Err(map_invocation(e)),
+                stitch_ranges(start, len, |range| {
+                    let media = media.clone();
+                    async move {
+                        // `skip_chunks` advances by `limit * n`, so position the
+                        // iterator at 4 KiB granularity first, then widen the chunk.
+                        let mut download =
+                            self.client.iter_download(&media).chunk_size(ALIGN as i32);
+                        let skip = i32::try_from(range.offset / ALIGN).map_err(|_| {
+                            StorWeaveError::InvalidInput(format!(
+                                "telegram offset {} exceeds skip_chunks range",
+                                range.offset
+                            ))
+                        })?;
+                        if skip > 0 {
+                            download = download.skip_chunks(skip);
                         }
+                        let mut download = download.chunk_size(range.limit as i32);
+                        let mut chunk = Vec::with_capacity(range.limit as usize);
+                        while (chunk.len() as u64) < range.limit as u64 {
+                            match download.next().await {
+                                Ok(Some(part)) => chunk.extend_from_slice(&part),
+                                Ok(None) => break,
+                                Err(e) => return Err(map_invocation(e)),
+                            }
+                        }
+                        Ok(chunk)
                     }
-                    out.extend_from_slice(&trim_chunk(range, &chunk, start, len));
-                }
-                Ok(out)
+                })
+                .await
             },
             || async {
                 *media.lock().expect("media mutex") = Some(self.fetch_media(peer, message_id).await?);

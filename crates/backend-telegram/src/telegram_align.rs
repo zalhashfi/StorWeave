@@ -1,6 +1,8 @@
 //! MTProto `upload.getFile` alignment rules: offset must be a multiple of 4 KiB
 //! and `limit` must be a multiple of 4 KiB in `4096..=512 KiB`.
 
+use storweave_core::error::StorWeaveError;
+
 /// Minimum `upload.getFile` limit (4 KiB).
 pub const ALIGN: u64 = 4096;
 
@@ -63,6 +65,27 @@ pub fn trim_chunk(range: AlignedRange, chunk: &[u8], offset: u64, len: u64) -> V
     chunk[from..to.min(chunk.len())].to_vec()
 }
 
+/// Assemble a logical read `(offset, len)` from aligned chunks: for each
+/// range returned by [`align_read`], await `fetch(range)` and trim the result
+/// to the requested window. The transport is supplied by the caller, so the
+/// range/trim sequence is testable without Telegram.
+pub async fn stitch_ranges<F, Fut>(
+    offset: u64,
+    len: u64,
+    mut fetch: F,
+) -> Result<Vec<u8>, StorWeaveError>
+where
+    F: FnMut(AlignedRange) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, StorWeaveError>>,
+{
+    let mut out = Vec::with_capacity(len as usize);
+    for range in align_read(offset, len) {
+        let chunk = fetch(range).await?;
+        out.extend_from_slice(&trim_chunk(range, &chunk, offset, len));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +127,45 @@ mod tests {
         assert_eq!(ranges[0].limit as u64, MAX_LIMIT);
         assert_eq!(ranges[1].limit as u64, MAX_LIMIT);
         assert_eq!(ranges[2].limit as u64, ALIGN);
+    }
+
+    #[tokio::test]
+    async fn stitch_fetches_aligned_ranges_and_returns_exact_window() {
+        // Logical bytes are `i % 251` over a 4 MiB virtual file; the mock
+        // serves each aligned range like Telegram would.
+        let file_len = 4 * 1024 * 1024u64;
+        let mock = |r: AlignedRange| async move {
+            assert!(r.is_valid(), "{r:?}");
+            assert!(r.offset + r.limit as u64 <= file_len, "{r:?}");
+            Ok((0..r.limit)
+                .map(|i| ((r.offset + i as u64) % 251) as u8)
+                .collect())
+        };
+        for (offset, len) in [(0, 10), (5, 10), (4095, 2), (MAX_LIMIT - 7, 20), (1_000_000, 2_500_000)] {
+            let got = stitch_ranges(offset, len, mock).await.unwrap();
+            let want: Vec<u8> = (offset..offset + len)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            assert_eq!(got.len() as u64, len, "offset {offset} len {len}");
+            assert_eq!(got, want, "offset {offset} len {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stitch_truncates_at_eof_and_propagates_error() {
+        // Mock returns short chunks (file ends at 10 bytes).
+        let got = stitch_ranges(0, 100, |r| async move {
+            Ok((0..10u64.min(r.limit as u64)).map(|i| i as u8).collect())
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, (0..10u8).collect::<Vec<_>>());
+
+        let err = stitch_ranges(0, 4096, |_| async {
+            Err::<Vec<u8>, _>(StorWeaveError::Transient("boom".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StorWeaveError::Transient(_)));
     }
 }
