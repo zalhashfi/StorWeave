@@ -78,6 +78,7 @@ pub async fn run(mountpoint: &Path, opts: Options) -> Result<(), StorWeaveError>
     );
 
     mount_readonly(fs, PathBuf::from(mountpoint))
+        .await
         .map_err(|e| StorWeaveError::Transient(format!("mount: {e}")))
 }
 

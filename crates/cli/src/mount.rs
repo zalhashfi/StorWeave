@@ -136,7 +136,7 @@ fn acquire_sync(
 ///
 /// Reads go through `read_cached` (block granularity), so a partial read does
 /// not require a full download; the optional `DiskCache` sits in front.
-pub fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), StorWeaveError> {
+pub async fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), StorWeaveError> {
     let mut dispatcher = Dispatcher::new();
     let prefix = match opts.backend.as_str() {
         "gdrive" => "GoogleDrive",
@@ -204,6 +204,7 @@ pub fn build_and_mount(entries: Vec<Entry>, opts: &MountOptions) -> Result<(), S
     ));
 
     mount_readonly(fs, opts.mountpoint.clone())
+        .await
         .map_err(|e| StorWeaveError::Transient(format!("mount: {e}")))
 }
 
@@ -279,7 +280,7 @@ pub async fn fetch_entries(opts: &MountOptions) -> Result<Vec<Entry>, StorWeaveE
 pub async fn run(opts: MountOptions) -> Result<(), StorWeaveError> {
     let entries = fetch_entries(&opts).await?;
     let _delta = spawn_delta_loop(&opts).await?;
-    let result = build_and_mount(entries, &opts);
+    let result = build_and_mount(entries, &opts).await;
     if let Some(task) = _delta {
         task.abort();
     }
@@ -354,14 +355,14 @@ mod tests {
         assert!(acquire_sync(&scheduler, Lane::Interactive).is_ok());
     }
 
-    #[test]
-    fn unknown_backend_is_rejected() {
+    #[tokio::test]
+    async fn unknown_backend_is_rejected() {
         let opts = MountOptions {
             backend: "dropbox".into(),
             mountpoint: PathBuf::from("/tmp/x"),
             ..Default::default()
         };
-        let err = build_and_mount(Vec::new(), &opts).unwrap_err();
+        let err = build_and_mount(Vec::new(), &opts).await.unwrap_err();
         assert!(matches!(err, StorWeaveError::InvalidInput(_)));
     }
 
