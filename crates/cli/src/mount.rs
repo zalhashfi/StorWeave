@@ -281,7 +281,7 @@ pub fn write_hook(
             WriteEvent::Write { ino, offset, len } => {
                 ("write", *ino, None, None, Some(*offset), Some(*len))
             }
-            WriteEvent::Truncate { ino, size } => ("write", *ino, None, None, Some(0), Some(*size)),
+            WriteEvent::Truncate { ino, size } => ("truncate", *ino, None, None, None, Some(*size)),
             WriteEvent::Rename {
                 ino,
                 newparent,

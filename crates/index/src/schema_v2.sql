@@ -4,7 +4,7 @@
 CREATE TABLE IF NOT EXISTS write_ops (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     op            TEXT NOT NULL
-                  CHECK (op IN ('create', 'write', 'rename', 'unlink', 'mkdir', 'rmdir')),
+                  CHECK (op IN ('create', 'write', 'truncate', 'rename', 'unlink', 'mkdir', 'rmdir')),
     file_id       TEXT NOT NULL,
     parent        TEXT,
     name          TEXT,
