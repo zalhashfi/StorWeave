@@ -477,11 +477,18 @@ where
 
     /// Truncate/extend the sparse local buffer to `size` so a later read sees
     /// zeros past the new end and never stale bytes.
-    fn truncate_local(&self, ino: u64, size: u64) {
+    fn truncate_local(&self, ino: u64, size: u64, old_size: u64) {
         let mut local = self.local_data.write().expect("local data");
-        let Some(entry) = local.get_mut(&ino) else {
-            return;
-        };
+        // A remote file that was never written locally has no entry yet; record
+        // its length so blocks past it read as zeros without fetching. Shrinking
+        // lowers `remote_len` so bytes past the new end are never fetched.
+        let entry = local.entry(ino).or_insert_with(|| LocalFile {
+            remote_len: Some(old_size),
+            blocks: BTreeMap::new(),
+        });
+        if let Some(rl) = entry.remote_len {
+            entry.remote_len = Some(rl.min(size));
+        }
         let keep = size.div_ceil(LOCAL_BLOCK);
         entry.blocks.retain(|&b, _| b < keep);
         if size % LOCAL_BLOCK != 0 {
@@ -519,10 +526,14 @@ where
                         });
                         slices.push((block, slice));
                     }
-                    (entry.remote_len, slices)
+                    (Some(entry.remote_len), slices)
                 }
+                // Never written locally: every byte comes from the backend.
                 None => (None, Vec::new()),
             }
+        };
+        let Some(remote_len) = remote_len else {
+            return (self.read)(ino, offset, want);
         };
         for (block, slice) in local_slices {
             let block_start = block * LOCAL_BLOCK;
@@ -757,11 +768,12 @@ where
         let ino = u64::from(ino);
         let mut tree = self.tree.write().expect("tree lock");
         if let Some(size) = changes.size {
+            let old_size = tree.node(ino).map(|n| n.size).unwrap_or(size);
             if !tree.set_size(ino, size) {
                 reply.error(Errno::ENOENT);
                 return;
             }
-            self.truncate_local(ino, size);
+            self.truncate_local(ino, size, old_size);
             drop(tree);
             self.notify(WriteEvent::Truncate { ino, size });
             let tree = self.tree.read().expect("tree lock");
@@ -1308,9 +1320,9 @@ mod tests {
 
         // Shrink to 5, then extend to 8: the tail must read as zeros.
         fs.tree.write().unwrap().set_size(ino, 5);
-        fs.truncate_local(ino, 5);
+        fs.truncate_local(ino, 5, 11);
         fs.tree.write().unwrap().set_size(ino, 8);
-        fs.truncate_local(ino, 8);
+        fs.truncate_local(ino, 8, 5);
         assert_eq!(fs.read_merged(ino, 0, 8).unwrap(), b"hello\0\0\0");
     }
 
@@ -1331,5 +1343,70 @@ mod tests {
         assert_eq!(errno_to_fuser(StorWeaveError::NotFound("x".into())), Errno::ENOENT);
         assert_eq!(errno_to_fuser(StorWeaveError::Unsupported("x")), Errno::ENOTSUP);
         assert_eq!(errno_to_fuser(StorWeaveError::Offline), Errno::EIO);
+    }
+
+    #[test]
+    fn read_merged_without_local_entry_fetches_remote_bytes() {
+        // Regression: a file never written locally has no `local_data` entry;
+        // read_merged must still fetch from the backend closure.
+        let tree = {
+            let mut t = VirtualTree::new();
+            t.add_file(ROOT, "remote.txt", b"remote payload");
+            t
+        };
+        let fs = ReadOnlyFs::new(
+            tree,
+            |_ino, offset, want| {
+                let data = b"remote payload";
+                let start = (offset as usize).min(data.len());
+                let end = (start + want as usize).min(data.len());
+                Ok(data[start..end].to_vec())
+            },
+            14,
+        );
+        let ino = fs.tree.read().unwrap().lookup(ROOT, "remote.txt").unwrap();
+        assert_eq!(fs.read_merged(ino, 0, 6).unwrap(), b"remote");
+        assert_eq!(fs.read_merged(ino, 7, 7).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn truncate_remote_file_never_written_locally_never_fetches_past_end() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_for_closure = Arc::clone(&calls);
+        let tree = {
+            let mut t = VirtualTree::new();
+            t.add_file_size(ROOT, "remote.bin", 2 * LOCAL_BLOCK);
+            t
+        };
+        let fs = ReadOnlyFs::new(
+            tree,
+            move |_ino, offset, want| {
+                calls_for_closure.lock().unwrap().push((offset, want));
+                Ok(vec![7u8; want as usize])
+            },
+            2 * LOCAL_BLOCK,
+        )
+        .with_write_hook(Arc::new(|_| {}));
+        let ino = fs.tree.read().unwrap().lookup(ROOT, "remote.bin").unwrap();
+
+        // Shrink to 100 bytes, then extend to 200: only bytes < 100 may be
+        // fetched; the tail must read as zeros.
+        fs.tree.write().unwrap().set_size(ino, 100);
+        fs.truncate_local(ino, 100, 2 * LOCAL_BLOCK);
+        fs.tree.write().unwrap().set_size(ino, 200);
+        fs.truncate_local(ino, 200, 100);
+
+        let got = fs.read_merged(ino, 0, 200).unwrap();
+        assert_eq!(got.len(), 200);
+        assert!(got[..100].iter().all(|&b| b == 7));
+        assert!(got[100..].iter().all(|&b| b == 0), "tail must be zeros");
+        let fetched_end: u64 = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(o, w)| o + *w as u64)
+            .max()
+            .unwrap_or(0);
+        assert!(fetched_end <= 100, "must not fetch past the truncate point");
     }
 }
