@@ -16,7 +16,7 @@ use fuser::{
     KernelConfig, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
     ReplyOpen, ReplyStatfs, Request, SetAttr,
 };
-use storweave_core::error::{errno, StorWeaveError};
+use storweave_core::error::{StorWeaveError, errno};
 
 const TTL: Duration = Duration::from_secs(1);
 const ROOT: u64 = 1;
@@ -133,9 +133,11 @@ impl VirtualTree {
         else {
             return false;
         };
-        let collide = self.children(parent).iter().copied().find(|&c| {
-            c != ino && self.nodes.get(&c).is_some_and(|n| n.name == name)
-        });
+        let collide = self
+            .children(parent)
+            .iter()
+            .copied()
+            .find(|&c| c != ino && self.nodes.get(&c).is_some_and(|n| n.name == name));
         if let Some(old) = collide {
             self.remove(old);
         }
@@ -227,6 +229,37 @@ impl VirtualTree {
         true
     }
 
+    /// Reserve a fresh inode number (used to re-key a restored dirty file
+    /// whose inode collides with a remote entry).
+    pub fn alloc_ino(&mut self) -> u64 {
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        ino
+    }
+
+    /// Re-create a node with an explicit inode after a restart (the staged
+    /// bytes are keyed by inode, so the inode must survive). Keeps `next_ino`
+    /// above every restored inode.
+    pub fn restore_file(&mut self, ino: u64, parent: u64, name: &str, size: u64) {
+        self.next_ino = self.next_ino.max(ino + 1);
+        if let Some(node) = self.nodes.get_mut(&ino) {
+            node.name = name.to_string();
+            node.size = size;
+            node.mtime = SystemTime::now();
+            return;
+        }
+        let node = Node {
+            ino,
+            parent,
+            name: name.to_string(),
+            kind: NodeKind::File,
+            size,
+            mtime: SystemTime::now(),
+        };
+        self.nodes.insert(ino, node);
+        self.children.entry(parent).or_default().push(ino);
+    }
+
     pub fn node(&self, ino: u64) -> Option<&Node> {
         self.nodes.get(&ino)
     }
@@ -247,7 +280,13 @@ impl VirtualTree {
     }
 
     /// Read a byte range `[offset, offset+size)` of a file, clamped to its size.
-    pub fn read_range(&self, ino: u64, offset: u64, size: u32, data: &[u8]) -> Result<Vec<u8>, StorWeaveError> {
+    pub fn read_range(
+        &self,
+        ino: u64,
+        offset: u64,
+        size: u32,
+        data: &[u8],
+    ) -> Result<Vec<u8>, StorWeaveError> {
         let node = self
             .node(ino)
             .ok_or_else(|| StorWeaveError::NotFound(format!("inode {ino}")))?;
@@ -279,6 +318,20 @@ fn attr(node: &Node) -> FileAttr {
     attr_with_mode(node, false)
 }
 
+/// uid/gid reported for every node: the mount process's effective ids (from
+/// `/proc/self`), so a non-root `--writable` mount with `DefaultPermissions`
+/// can write the files it reports as 0644. Without `unsafe` we cannot call
+/// `geteuid`; `/proc/self` is owned by the effective uid/gid on Linux.
+fn owner_ids() -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+    static IDS: OnceLock<(u32, u32)> = OnceLock::new();
+    *IDS.get_or_init(|| match std::fs::metadata("/proc/self") {
+        Ok(m) => (m.uid(), m.gid()),
+        Err(_) => (0, 0),
+    })
+}
+
 /// `writable` selects 0644/0755 instead of 0444/0555 so a non-root user can
 /// write through a `--writable` mount (with `DefaultPermissions`, the kernel
 /// enforces these mode bits).
@@ -308,8 +361,8 @@ fn attr_with_mode(node: &Node, writable: bool) -> FileAttr {
             NodeKind::File => 1,
             NodeKind::Dir => 2,
         },
-        uid: 0,
-        gid: 0,
+        uid: owner_ids().0,
+        gid: owner_ids().1,
         rdev: 0,
         blksize: BLOCK_SIZE,
         flags: 0,
@@ -321,22 +374,86 @@ fn attr_with_mode(node: &Node, writable: bool) -> FileAttr {
 /// expected to persist the op; the upload happens asynchronously later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteEvent {
-    Create { ino: u64, parent: u64, name: String },
-    Write { ino: u64, offset: u64, len: u64 },
-    Truncate { ino: u64, size: u64 },
-    Rename { ino: u64, newparent: u64, newname: String },
-    Unlink { ino: u64, parent: u64, name: String },
-    Mkdir { ino: u64, parent: u64, name: String },
-    Rmdir { ino: u64, parent: u64, name: String },
+    Create {
+        ino: u64,
+        parent: u64,
+        name: String,
+    },
+    /// `old_size` is the size before this write (the remote size for the first
+    /// local mutation), needed to rebuild unstaged blocks on upload.
+    Write {
+        ino: u64,
+        offset: u64,
+        len: u64,
+        old_size: u64,
+    },
+    Truncate {
+        ino: u64,
+        size: u64,
+        old_size: u64,
+    },
+    Rename {
+        ino: u64,
+        newparent: u64,
+        newname: String,
+    },
+    Unlink {
+        ino: u64,
+        parent: u64,
+        name: String,
+    },
+    Mkdir {
+        ino: u64,
+        parent: u64,
+        name: String,
+    },
+    Rmdir {
+        ino: u64,
+        parent: u64,
+        name: String,
+    },
 }
 
 /// Persistence hook for local writes. `None` on the filesystem means the
 /// mount is read-only and every mutating operation fails with `EROFS`.
 pub type WriteHook = Arc<dyn Fn(WriteEvent) + Send + Sync>;
 
+/// Durable staging store for locally modified blocks. A block is written here
+/// before the FUSE write is acknowledged, so a crash leaves the bytes on disk
+/// next to the `write_ops`/`dirty_files` row that says what to upload.
+pub trait DirtyStore: Send + Sync {
+    fn write_block(&self, ino: u64, block: u64, data: &[u8]) -> io::Result<()>;
+    fn read_block(&self, ino: u64, block: u64) -> io::Result<Option<Vec<u8>>>;
+    fn blocks(&self, ino: u64) -> io::Result<Vec<u64>>;
+    fn truncate_blocks(&self, ino: u64, keep: u64) -> io::Result<()>;
+    fn remove_file(&self, ino: u64) -> io::Result<()>;
+}
+
+impl DirtyStore for storweave_cache::StagingStore {
+    fn write_block(&self, ino: u64, block: u64, data: &[u8]) -> io::Result<()> {
+        storweave_cache::StagingStore::write_block(self, ino, block, data)
+    }
+
+    fn read_block(&self, ino: u64, block: u64) -> io::Result<Option<Vec<u8>>> {
+        storweave_cache::StagingStore::read_block(self, ino, block)
+    }
+
+    fn blocks(&self, ino: u64) -> io::Result<Vec<u64>> {
+        storweave_cache::StagingStore::blocks(self, ino)
+    }
+
+    fn truncate_blocks(&self, ino: u64, keep: u64) -> io::Result<()> {
+        storweave_cache::StagingStore::truncate_blocks(self, ino, keep)
+    }
+
+    fn remove_file(&self, ino: u64) -> io::Result<()> {
+        storweave_cache::StagingStore::remove_file(self, ino)
+    }
+}
+
 /// Local block size for the write buffer. Every block stored here is exactly
 /// `LOCAL_BLOCK` bytes (zero-padded), so a read slice is always valid.
-const LOCAL_BLOCK: u64 = BLOCK_SIZE as u64;
+pub const LOCAL_BLOCK: u64 = BLOCK_SIZE as u64;
 
 /// Sparse local bytes for one file touched through this mount.
 #[derive(Debug, Default)]
@@ -358,6 +475,9 @@ pub struct ReadOnlyFs<F: Fn(u64, u64, u32) -> Result<Vec<u8>, StorWeaveError> + 
     pub total_bytes: u64,
     pub inodes: lru::InodeCache,
     pub write_hook: Option<WriteHook>,
+    /// Durable staging store for dirty blocks (write-back); `None` keeps
+    /// writes in memory only (tests / read-only mounts).
+    pub dirty_store: Option<Arc<dyn DirtyStore>>,
     /// Sparse local blocks for files created or written through this mount.
     /// Blocks not stored here fall back to the backend closure.
     local_data: RwLock<HashMap<u64, LocalFile>>,
@@ -380,6 +500,7 @@ where
             total_bytes,
             inodes: lru::InodeCache::new(storweave_index::DEFAULT_LRU_INODES),
             write_hook: None,
+            dirty_store: None,
             local_data: RwLock::new(HashMap::new()),
         }
     }
@@ -387,6 +508,12 @@ where
     /// Accept local writes and report them to `hook` (the write-back queue).
     pub fn with_write_hook(mut self, hook: WriteHook) -> Self {
         self.write_hook = Some(hook);
+        self
+    }
+
+    /// Persist dirty blocks to `store` before acking a write.
+    pub fn with_dirty_store(mut self, store: Arc<dyn DirtyStore>) -> Self {
+        self.dirty_store = Some(store);
         self
     }
 
@@ -409,7 +536,11 @@ where
         };
         let end = offset + data.len() as u64;
         let first_block = offset / LOCAL_BLOCK;
-        let last_block = if end == 0 { first_block } else { (end - 1) / LOCAL_BLOCK };
+        let last_block = if end == 0 {
+            first_block
+        } else {
+            (end - 1) / LOCAL_BLOCK
+        };
         // Record remote_len once for a pre-existing file, then find which
         // touched blocks are only partially covered and must be seeded.
         let (remote_len, missing) = {
@@ -421,19 +552,29 @@ where
             let missing: Vec<u64> = (first_block..=last_block)
                 .filter(|&b| {
                     let block_start = b * LOCAL_BLOCK;
-                    let fully_covered =
-                        offset <= block_start && end >= block_start + LOCAL_BLOCK;
+                    let fully_covered = offset <= block_start && end >= block_start + LOCAL_BLOCK;
                     !fully_covered && !entry.blocks.contains_key(&b)
                 })
                 .collect();
             (entry.remote_len, missing)
         };
-        // Fetch the untouched bytes of each missing block: at most one
-        // LOCAL_BLOCK per touched block, never the whole file.
+        // Seed each partially covered block: from the staging store when the
+        // file was restored after a restart, otherwise from the backend. At
+        // most one LOCAL_BLOCK per touched block, never the whole file.
         let mut seeds: Vec<(u64, Vec<u8>)> = Vec::with_capacity(missing.len());
         for block in missing {
-            let block_start = block * LOCAL_BLOCK;
             let mut buf = vec![0u8; LOCAL_BLOCK as usize];
+            let staged = self
+                .dirty_store
+                .as_ref()
+                .and_then(|store| store.read_block(ino, block).ok().flatten());
+            if let Some(bytes) = staged {
+                let n = bytes.len().min(LOCAL_BLOCK as usize);
+                buf[..n].copy_from_slice(&bytes[..n]);
+                seeds.push((block, buf));
+                continue;
+            }
+            let block_start = block * LOCAL_BLOCK;
             let fill = match remote_len {
                 Some(len) if block_start < len => (len - block_start).min(LOCAL_BLOCK) as usize,
                 _ => 0,
@@ -465,6 +606,19 @@ where
                 buf[in_block..in_block + take].copy_from_slice(&data[src..src + take]);
                 cursor += take as u64;
                 src += take;
+            }
+        }
+        // Persist the touched blocks before the caller sees success.
+        if let Some(store) = &self.dirty_store {
+            let local = self.local_data.read().expect("local data");
+            if let Some(entry) = local.get(&ino) {
+                for block in first_block..=last_block {
+                    if let Some(buf) = entry.blocks.get(&block) {
+                        store
+                            .write_block(ino, block, buf)
+                            .map_err(|e| StorWeaveError::Transient(format!("stage block: {e}")))?;
+                    }
+                }
             }
         }
         let mut tree = self.tree.write().expect("tree lock");
@@ -499,49 +653,74 @@ where
                 }
             }
         }
+        let tail = entry.blocks.get(&(size / LOCAL_BLOCK)).cloned();
+        drop(local);
+        if let Some(store) = &self.dirty_store {
+            let _ = store.truncate_blocks(ino, keep);
+            // The partial tail block changed (zero-filled past `size`).
+            if let Some(buf) = tail {
+                if size % LOCAL_BLOCK != 0 {
+                    let _ = store.write_block(ino, size / LOCAL_BLOCK, &buf);
+                }
+            }
+        }
     }
 
     /// Read `[offset, offset+want)` merging local blocks over the backend
     /// closure. A block present locally is served from memory; a missing block
     /// comes from the closure, or zeros past the recorded remote length (or for
     /// a locally created file).
-    fn read_merged(&self, ino: u64, offset: u64, want: u32) -> Result<Vec<u8>, StorWeaveError> {
+    pub fn read_merged(&self, ino: u64, offset: u64, want: u32) -> Result<Vec<u8>, StorWeaveError> {
         let end = offset + want as u64;
         let first_block = offset / LOCAL_BLOCK;
         let last_block = (end - 1) / LOCAL_BLOCK;
         let mut out = Vec::with_capacity(want as usize);
-        // Snapshot the local slices we need, then drop the lock before any
+        // Snapshot the needed local slices, then drop the lock before any
         // backend call.
-        let (remote_len, local_slices) = {
+        let (remote_len, slices) = {
             let local = self.local_data.read().expect("local data");
             match local.get(&ino) {
                 Some(entry) => {
                     let mut slices = Vec::with_capacity((last_block - first_block + 1) as usize);
                     for block in first_block..=last_block {
                         let block_start = block * LOCAL_BLOCK;
-                        let from = offset.max(block_start) - block_start;
-                        let to = end.min(block_start + LOCAL_BLOCK) - block_start;
-                        let slice = entry.blocks.get(&block).map(|b| {
-                            b[from as usize..to as usize].to_vec()
-                        });
-                        slices.push((block, slice));
+                        let in_block = (offset.max(block_start) - block_start) as usize;
+                        let to = (end.min(block_start + LOCAL_BLOCK) - block_start) as usize;
+                        let slice = entry
+                            .blocks
+                            .get(&block)
+                            .map(|b| b[in_block..to.min(b.len())].to_vec());
+                        slices.push((block, in_block, to - in_block, slice));
                     }
-                    (Some(entry.remote_len), slices)
+                    (entry.remote_len, slices)
                 }
                 // Never written locally: every byte comes from the backend.
-                None => (None, Vec::new()),
+                None => return (self.read)(ino, offset, want),
             }
         };
-        let Some(remote_len) = remote_len else {
-            return (self.read)(ino, offset, want);
-        };
-        for (block, slice) in local_slices {
+        for (block, in_block, len, slice) in slices {
             let block_start = block * LOCAL_BLOCK;
-            let from = offset.max(block_start);
-            let to = end.min(block_start + LOCAL_BLOCK);
-            let len = (to - from) as usize;
-            match slice {
-                Some(bytes) => out.extend_from_slice(&bytes[..bytes.len().min(len)]),
+            let from = block_start + in_block as u64;
+            let to = from + len as u64;
+            // A restored file keeps its bytes in the staging store.
+            let staged = match slice {
+                Some(bytes) => Some(bytes),
+                None => self
+                    .dirty_store
+                    .as_ref()
+                    .and_then(|store| store.read_block(ino, block).ok().flatten())
+                    .map(|buf| {
+                        let to = (in_block + len).min(buf.len());
+                        buf[in_block.min(buf.len())..to].to_vec()
+                    }),
+            };
+            match staged {
+                Some(bytes) => {
+                    out.extend_from_slice(&bytes[..bytes.len().min(len)]);
+                    if bytes.len() < len {
+                        out.resize(out.len() + (len - bytes.len()), 0);
+                    }
+                }
                 None => {
                     // Missing local block: zeros past the remote end (or for a
                     // locally created file), otherwise fetch from the backend.
@@ -552,13 +731,12 @@ where
                     if past_remote {
                         out.resize(out.len() + len, 0);
                     } else {
-                        let fetch_from = from;
                         let fetch_len = match remote_len {
-                            Some(rl) => (to.min(rl).saturating_sub(fetch_from)) as u32,
+                            Some(rl) => (to.min(rl).saturating_sub(from)) as u32,
                             None => len as u32,
                         };
                         if fetch_len > 0 {
-                            let bytes = (self.read)(ino, fetch_from, fetch_len)?;
+                            let bytes = (self.read)(ino, from, fetch_len)?;
                             let n = bytes.len().min(len);
                             out.extend_from_slice(&bytes[..n]);
                             if n < len {
@@ -584,6 +762,20 @@ where
     pub fn with_inode_cache(mut self, inodes: lru::InodeCache) -> Self {
         self.inodes = inodes;
         self
+    }
+
+    /// Re-attach a locally modified file after a restart: its blocks live in
+    /// the staging store and `remote_len` is the remote size the edit started
+    /// from (`None` for a file created locally).
+    pub fn restore_local(&self, ino: u64, remote_len: Option<u64>) {
+        self.local_data
+            .write()
+            .expect("local data")
+            .entry(ino)
+            .or_insert_with(|| LocalFile {
+                remote_len,
+                blocks: BTreeMap::new(),
+            });
     }
 }
 
@@ -775,7 +967,11 @@ where
             }
             self.truncate_local(ino, size, old_size);
             drop(tree);
-            self.notify(WriteEvent::Truncate { ino, size });
+            self.notify(WriteEvent::Truncate {
+                ino,
+                size,
+                old_size,
+            });
             let tree = self.tree.read().expect("tree lock");
             return match tree.node(ino) {
                 Some(node) => reply.attr(&TTL, &attr_with_mode(node, self.writable())),
@@ -853,12 +1049,14 @@ where
         let node = tree.node(ino).expect("new node");
         let attr = attr_with_mode(node, self.writable());
         drop(tree);
-        self.notify(WriteEvent::Create {
-            ino,
-            parent,
-            name,
-        });
-        reply.created(&TTL, &attr, Generation(0), FileHandle(ino), FopenFlags::empty());
+        self.notify(WriteEvent::Create { ino, parent, name });
+        reply.created(
+            &TTL,
+            &attr,
+            Generation(0),
+            FileHandle(ino),
+            FopenFlags::empty(),
+        );
     }
 
     fn mkdir(
@@ -891,11 +1089,7 @@ where
         let node = tree.node(ino).expect("new dir");
         let attr = attr_with_mode(node, self.writable());
         drop(tree);
-        self.notify(WriteEvent::Mkdir {
-            ino,
-            parent,
-            name,
-        });
+        self.notify(WriteEvent::Mkdir { ino, parent, name });
         reply.entry(&TTL, &attr, Generation(0));
     }
 
@@ -924,6 +1118,9 @@ where
         }
         tree.remove(ino);
         self.local_data.write().expect("local data").remove(&ino);
+        if let Some(store) = &self.dirty_store {
+            let _ = store.remove_file(ino);
+        }
         drop(tree);
         self.notify(WriteEvent::Unlink { ino, parent, name });
         reply.ok();
@@ -990,11 +1187,32 @@ where
                 return;
             }
         }
+        let replaced = tree
+            .lookup(newparent, &newname)
+            .filter(|&existing| existing != ino);
         if !tree.rename(ino, newparent, &newname) {
             reply.error(Errno::EINVAL);
             return;
         }
+        if let Some(existing) = replaced {
+            self.local_data
+                .write()
+                .expect("local data")
+                .remove(&existing);
+            if let Some(store) = &self.dirty_store {
+                let _ = store.remove_file(existing);
+            }
+        }
         drop(tree);
+        if let Some(existing) = replaced {
+            // The replaced target is gone: record it like an unlink so the
+            // write-back queue drops its row and deletes its remote object.
+            self.notify(WriteEvent::Unlink {
+                ino: existing,
+                parent: newparent,
+                name: newname.clone(),
+            });
+        }
         self.notify(WriteEvent::Rename {
             ino,
             newparent,
@@ -1019,12 +1237,18 @@ where
             reply.error(Errno::EROFS);
             return;
         }
-        match self.local_write(u64::from(ino), offset, data) {
+        let ino = u64::from(ino);
+        let old_size = {
+            let tree = self.tree.read().expect("tree lock");
+            tree.node(ino).map(|n| n.size).unwrap_or(0)
+        };
+        match self.local_write(ino, offset, data) {
             Ok(()) => {
                 self.notify(WriteEvent::Write {
-                    ino: u64::from(ino),
+                    ino,
                     offset,
                     len: data.len() as u64,
+                    old_size,
                 });
                 reply.written(data.len() as u32);
             }
@@ -1036,7 +1260,9 @@ where
 fn check_parent(tree: &VirtualTree, parent: u64) -> Result<(), StorWeaveError> {
     match tree.node(parent) {
         Some(n) if n.kind == NodeKind::Dir => Ok(()),
-        Some(_) => Err(StorWeaveError::InvalidInput("parent is not a directory".into())),
+        Some(_) => Err(StorWeaveError::InvalidInput(
+            "parent is not a directory".into(),
+        )),
         None => Err(StorWeaveError::NotFound(format!("parent inode {parent}"))),
     }
 }
@@ -1098,8 +1324,7 @@ where
     };
     let session = fuser::spawn_mount(fs, &mountpoint, &options)?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = sigint.recv() => {}
         _ = sigterm.recv() => {}
@@ -1217,7 +1442,10 @@ mod tests {
         assert!(tree.lookup(b, "f.txt").is_none());
         assert!(tree.children(b).is_empty());
 
-        assert!(!tree.rename(a, b, "x"), "cannot move a dir into its own subtree");
+        assert!(
+            !tree.rename(a, b, "x"),
+            "cannot move a dir into its own subtree"
+        );
         assert!(!tree.rename(ROOT, ROOT, "x"), "root cannot move");
         assert!(!tree.rename(f, 999, "x"), "missing parent");
     }
@@ -1301,7 +1529,8 @@ mod tests {
         )
         .with_write_hook(Arc::new(|_| {}));
         let ino = fs.tree.read().unwrap().lookup(ROOT, "f").unwrap();
-        fs.local_write(ino, 0, &vec![1u8; LOCAL_BLOCK as usize]).unwrap();
+        fs.local_write(ino, 0, &vec![1u8; LOCAL_BLOCK as usize])
+            .unwrap();
         assert_eq!(*calls.lock().unwrap(), 0, "a full block needs no seed");
     }
 
@@ -1340,8 +1569,14 @@ mod tests {
     #[test]
     fn errno_mapping_covers_core_variants() {
         assert_eq!(errno_to_fuser(StorWeaveError::QuotaExceeded), Errno::ENOSPC);
-        assert_eq!(errno_to_fuser(StorWeaveError::NotFound("x".into())), Errno::ENOENT);
-        assert_eq!(errno_to_fuser(StorWeaveError::Unsupported("x")), Errno::ENOTSUP);
+        assert_eq!(
+            errno_to_fuser(StorWeaveError::NotFound("x".into())),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            errno_to_fuser(StorWeaveError::Unsupported("x")),
+            Errno::ENOTSUP
+        );
         assert_eq!(errno_to_fuser(StorWeaveError::Offline), Errno::EIO);
     }
 

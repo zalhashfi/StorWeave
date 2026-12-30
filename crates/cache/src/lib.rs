@@ -141,6 +141,24 @@ impl DiskCache {
         Ok(())
     }
 
+    /// Drop every cached block belonging to `file_id` (after an upload
+    /// replaced the remote content).
+    pub fn remove_file(&self, file_id: &str) {
+        let mut entries = self.entries.lock().expect("cache lock");
+        let mut total = self.total_bytes.lock().expect("cache lock");
+        let victims: Vec<BlockKey> = entries
+            .keys()
+            .filter(|k| k.file_id == file_id)
+            .cloned()
+            .collect();
+        for key in victims {
+            if let Some(entry) = entries.remove(&key) {
+                let _ = std::fs::remove_file(&entry.path);
+                *total = total.saturating_sub(entry.size);
+            }
+        }
+    }
+
     pub fn total_bytes(&self) -> u64 {
         *self.total_bytes.lock().expect("cache lock")
     }
@@ -154,7 +172,13 @@ impl DiskCache {
         let safe: String = key
             .file_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.dir.join(format!("{safe}-{}.blk", key.offset))
     }
@@ -244,3 +268,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+pub mod staging;
+pub use staging::{StagingReader, StagingStore};

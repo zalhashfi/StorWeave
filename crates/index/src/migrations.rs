@@ -29,6 +29,9 @@ pub fn migrate(conn: &mut Connection, path: &Path) -> Result<(), IndexError> {
     if current < 2 {
         tx.execute_batch(include_str!("schema_v2.sql"))?;
     }
+    if current < 3 {
+        tx.execute_batch(include_str!("schema_v3.sql"))?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())

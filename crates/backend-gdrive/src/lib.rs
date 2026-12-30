@@ -11,7 +11,7 @@ use std::time::Duration;
 use google_drive3::api::FileList;
 use http_body_util::BodyExt;
 
-use storweave_core::error::{classify_http, Retry, StorWeaveError};
+use storweave_core::error::{Retry, StorWeaveError, classify_http};
 
 /// Bytes requested per Range read (1 MiB, matching the Teldra tuning note).
 pub const RANGE_CHUNK: u64 = 1024 * 1024;
@@ -38,7 +38,22 @@ impl OAuthConfig {
             scopes: vec!["https://www.googleapis.com/auth/drive.readonly".into()],
         }
     }
+
+    /// Full `drive` scope: required for uploads, renames and deletes.
+    pub fn drive_rw() -> Self {
+        Self {
+            client_secret_path: PathBuf::from("client_secret.json"),
+            token_cache_path: PathBuf::from("storweave-token.json"),
+            scopes: vec!["https://www.googleapis.com/auth/drive".into()],
+        }
+    }
 }
+
+/// Scope string used by every Drive API call (must match the hub's scopes).
+pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+
+/// Resumable upload chunk size (ROADMAP: 8 MiB).
+pub const UPLOAD_CHUNK: u64 = 8 * 1024 * 1024;
 
 /// Result of a live probe: quota, initial page token and one file's head.
 #[derive(Debug, Clone)]
@@ -61,9 +76,8 @@ pub struct Quota {
 /// Build an authenticated Drive hub using the installed (desktop) OAuth flow.
 /// `yup-oauth2` persists the refresh token to `token_cache_path`; the file is
 /// created by the library, so we do not copy or print it.
-pub type DriveHubT = DriveHub<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
->;
+pub type DriveHubT =
+    DriveHub<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>>;
 
 pub async fn build_hub(config: &OAuthConfig) -> Result<DriveHubT, StorWeaveError> {
     let secret = yup_oauth2::read_application_secret(&config.client_secret_path)
@@ -180,7 +194,7 @@ where
     );
     let token = hub
         .auth
-        .get_token(&["https://www.googleapis.com/auth/drive.readonly"])
+        .get_token(&[DRIVE_SCOPE])
         .await
         .map_err(|e| StorWeaveError::Unauthorized(format!("token: {e}")))?
         .ok_or_else(|| StorWeaveError::Unauthorized("no access token".into()))?;
@@ -340,7 +354,10 @@ mod tests {
 
     #[test]
     fn range_header_parsing() {
-        assert_eq!(parse_range_header("bytes=0-1048575").unwrap(), (0, 1_048_575));
+        assert_eq!(
+            parse_range_header("bytes=0-1048575").unwrap(),
+            (0, 1_048_575)
+        );
         assert_eq!(parse_range_header("bytes=1024-2047").unwrap(), (1024, 2047));
         assert!(parse_range_header("bytes=2048-1024").is_err());
         assert!(parse_range_header("items=0-1").is_err());
@@ -363,7 +380,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, StorWeaveError::NotFound(_)));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1, "non-transient must not retry");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "non-transient must not retry"
+        );
 
         let attempts = AtomicU32::new(0);
         let err = with_retry(3, Duration::from_millis(1), || async {
@@ -373,7 +394,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, StorWeaveError::Transient(_)));
-        assert_eq!(attempts.load(Ordering::SeqCst), 3, "bounded to max_attempts");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "bounded to max_attempts"
+        );
     }
 
     #[test]
@@ -411,10 +436,7 @@ pub struct ChangedFile {
 
 /// Pull one page of deltas starting at `page_token`. A `410 Gone` means the
 /// token expired: the caller must full-resync (local state is left intact).
-pub async fn list_changes<C>(
-    hub: &DriveHub<C>,
-    page_token: &str,
-) -> Result<Delta, StorWeaveError>
+pub async fn list_changes<C>(hub: &DriveHub<C>, page_token: &str) -> Result<Delta, StorWeaveError>
 where
     C: google_apis_common::Connector,
 {
@@ -433,12 +455,9 @@ where
         .unwrap_or_default()
         .into_iter()
         .filter_map(|change| {
-            let id = change.file_id.or_else(|| {
-                change
-                    .file
-                    .as_ref()
-                    .and_then(|f| f.id.clone())
-            })?;
+            let id = change
+                .file_id
+                .or_else(|| change.file.as_ref().and_then(|f| f.id.clone()))?;
             let removed = change.removed.unwrap_or(false);
             let file = change.file.unwrap_or_default();
             Some(ChangedFile {
@@ -509,7 +528,9 @@ mod delta_tests {
     #[test]
     fn resync_detected_from_retry_policy() {
         assert!(is_resync_required(&StorWeaveError::ResyncRequired));
-        assert!(!is_resync_required(&StorWeaveError::Transient("500".into())));
+        assert!(!is_resync_required(&StorWeaveError::Transient(
+            "500".into()
+        )));
         assert!(!is_resync_required(&StorWeaveError::NotFound("x".into())));
     }
 }
@@ -522,6 +543,11 @@ pub struct RemoteFile {
     pub name: String,
     pub size: u64,
     pub mime: Option<String>,
+    /// Version marker used for conflict detection: md5Checksum when present,
+    /// else modifiedTime.
+    pub etag: Option<String>,
+    /// First parent folder id, when the file lives in a folder.
+    pub parent: Option<String>,
 }
 
 /// Fetch the metadata for one file by id. `size` is 0 for folders or when the
@@ -536,7 +562,10 @@ where
     let (_, file) = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
         hub.files()
             .get(file_id)
-            .param("fields", "id,name,size,mimeType")
+            .param(
+                "fields",
+                "id,name,size,mimeType,md5Checksum,modifiedTime,parents",
+            )
             .doit()
             .await
             .map_err(map_google_error)
@@ -548,11 +577,16 @@ where
         .ok_or_else(|| {
             StorWeaveError::InvalidInput(format!("file {file_id} has no readable size"))
         })?;
+    let etag = file
+        .md5_checksum
+        .or_else(|| file.modified_time.map(|t| t.to_rfc3339()));
     Ok(RemoteFile {
         id: file.id.unwrap_or_else(|| file_id.to_string()),
         name: file.name.unwrap_or_else(|| file_id.to_string()),
         size,
         mime: file.mime_type,
+        etag,
+        parent: file.parents.and_then(|p| p.into_iter().next()),
     })
 }
 
@@ -644,4 +678,481 @@ where
         }
     }
     Ok(())
+}
+
+/// Rename (and/or move) a file without uploading content.
+pub async fn rename_file<C>(
+    hub: &DriveHub<C>,
+    file_id: &str,
+    new_name: &str,
+) -> Result<(), StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let request = google_drive3::api::File {
+        name: Some(new_name.to_string()),
+        ..Default::default()
+    };
+    let result = with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.files()
+            .update(request.clone(), file_id)
+            .supports_all_drives(true)
+            .doit_without_upload()
+            .await
+            .map_err(map_google_error)
+    })
+    .await;
+    result.map(|_| ())
+}
+
+/// Permanently delete a file (used for copy-on-write cleanup and unlink).
+pub async fn delete_file<C>(hub: &DriveHub<C>, file_id: &str) -> Result<(), StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    with_retry(RETRY_ATTEMPTS, RETRY_MAX_WAIT, || async {
+        hub.files()
+            .delete(file_id)
+            .supports_all_drives(true)
+            .doit()
+            .await
+            .map_err(map_google_error)
+    })
+    .await
+    .map(|_| ())
+}
+
+/// What to upload: a new file (`file_id == None`) or replace an existing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadTarget<'a> {
+    Create {
+        name: &'a str,
+        parent: Option<&'a str>,
+    },
+    Update {
+        file_id: &'a str,
+    },
+}
+
+/// Where a resumable upload is: `url: None` means no session was started yet.
+/// `offset` is the number of bytes the server already confirmed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadSession {
+    pub url: Option<String>,
+    pub offset: u64,
+}
+
+impl UploadSession {
+    /// Persisted session parsed back from `dirty_files.upload_url/offset`.
+    pub fn resume(url: Option<String>, offset: u64) -> Self {
+        Self { url, offset }
+    }
+}
+
+/// Future returned by the chunk reader passed to [`upload_resumable`].
+pub type ChunkFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, StorWeaveError>> + Send + 'a>>;
+
+/// Upload `total` bytes in [`UPLOAD_CHUNK`] chunks with Drive's resumable
+/// protocol. `read_at(offset, len)` supplies exactly one chunk (from staged
+/// blocks merged over the remote base), so the whole file is never buffered.
+///
+/// `session` carries a previously persisted session URL and confirmed offset;
+/// when the server rejects it (`404`/`410`) a new session is opened and the
+/// upload restarts from zero. `on_session` is called after every chunk with
+/// the session URL and confirmed offset so the caller can persist progress
+/// (a crash mid-upload resumes instead of restarting).
+pub async fn upload_resumable<'a, C, F, P>(
+    hub: &'a DriveHub<C>,
+    target: UploadTarget<'_>,
+    mime_type: &str,
+    total: u64,
+    session: UploadSession,
+    mut read_at: F,
+    mut on_session: P,
+) -> Result<Uploaded, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+    F: FnMut(u64, u64) -> ChunkFuture<'a>,
+    P: FnMut(&str, u64),
+{
+    let token = hub
+        .auth
+        .get_token(&[DRIVE_SCOPE])
+        .await
+        .map_err(|e| StorWeaveError::Unauthorized(format!("token: {e}")))?
+        .ok_or_else(|| StorWeaveError::Unauthorized("no access token".into()))?;
+
+    let (mut url, mut offset) = match session.url {
+        Some(url) => (url, session.offset.min(total)),
+        None => {
+            let url = start_session(hub, &token, &target, mime_type, total).await?;
+            on_session(&url, 0);
+            (url, 0)
+        }
+    };
+
+    // Guard against a server that never makes progress (e.g. keeps answering
+    // 308 with the same offset or 308 on finalize): bounded retries, then a
+    // transient error so the worker tries again later instead of spinning.
+    let mut stalled = 0u32;
+    let mut last_progress = offset;
+    loop {
+        if offset >= total {
+            // Query the session: a finished upload answers 200/201 with the
+            // file resource, 308 means incomplete, 404/410 means it is gone.
+            match finalize_session(hub, &token, &url, total).await {
+                Ok(Some(file)) => return Ok(file),
+                Ok(None) => match query_status(hub, &token, &url, total).await? {
+                    Some(next) if next < total => {
+                        offset = next;
+                        if offset > last_progress {
+                            last_progress = offset;
+                            stalled = 0;
+                        } else {
+                            stalled += 1;
+                        }
+                    }
+                    Some(_) => stalled += 1,
+                    None => {
+                        url = start_session(hub, &token, &target, mime_type, total).await?;
+                        offset = 0;
+                        last_progress = 0;
+                        stalled = 0;
+                        on_session(&url, 0);
+                        continue;
+                    }
+                },
+                Err(StorWeaveError::ResyncRequired) => {
+                    url = start_session(hub, &token, &target, mime_type, total).await?;
+                    offset = 0;
+                    last_progress = 0;
+                    stalled = 0;
+                    on_session(&url, 0);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if stalled > 5 {
+                return Err(StorWeaveError::Transient(
+                    "drive upload session made no progress".into(),
+                ));
+            }
+            continue;
+        }
+
+        let end = (offset + UPLOAD_CHUNK).min(total);
+        let buf = read_at(offset, end - offset).await?;
+
+        match put_chunk(hub, &token, &url, offset, end, total, buf).await? {
+            ChunkResult::Incomplete { next } => {
+                offset = next.min(total);
+                if offset > last_progress {
+                    last_progress = offset;
+                    stalled = 0;
+                } else {
+                    stalled += 1;
+                    if stalled > 5 {
+                        return Err(StorWeaveError::Transient(
+                            "drive upload chunk made no progress".into(),
+                        ));
+                    }
+                }
+                on_session(&url, offset);
+            }
+            ChunkResult::Done(file) => return Ok(file),
+            ChunkResult::SessionGone => {
+                url = start_session(hub, &token, &target, mime_type, total).await?;
+                offset = 0;
+                last_progress = 0;
+                stalled = 0;
+                on_session(&url, 0);
+            }
+        }
+    }
+}
+
+enum ChunkResult {
+    Incomplete { next: u64 },
+    Done(Uploaded),
+    SessionGone,
+}
+
+/// Result of one upload: the remote file id and its new version marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uploaded {
+    pub id: String,
+    pub etag: Option<String>,
+}
+
+async fn start_session<C>(
+    hub: &DriveHub<C>,
+    token: &str,
+    target: &UploadTarget<'_>,
+    mime_type: &str,
+    total: u64,
+) -> Result<String, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let (url, method) = match target {
+        UploadTarget::Create { .. } => (
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true".to_string(),
+            hyper::Method::POST,
+        ),
+        UploadTarget::Update { file_id } => (
+            format!(
+                "https://www.googleapis.com/upload/drive/v3/files/{file_id}?uploadType=resumable&supportsAllDrives=true"
+            ),
+            hyper::Method::PATCH,
+        ),
+    };
+    let mut meta = serde_json::Map::new();
+    if let UploadTarget::Create { name, parent } = target {
+        meta.insert(
+            "name".into(),
+            serde_json::Value::String((*name).to_string()),
+        );
+        if let Some(parent) = parent {
+            meta.insert(
+                "parents".into(),
+                serde_json::Value::Array(vec![serde_json::Value::String((*parent).to_string())]),
+            );
+        }
+    }
+    let body = serde_json::Value::Object(meta).to_string();
+
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(&url)
+        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            hyper::header::CONTENT_TYPE,
+            "application/json; charset=UTF-8",
+        )
+        .header("X-Upload-Content-Type", mime_type)
+        .header("X-Upload-Content-Length", total.to_string())
+        .body(
+            http_body_util::Full::new(hyper::body::Bytes::from(body))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .map_err(|e| StorWeaveError::Transient(format!("request build: {e}")))?;
+    let response = hub
+        .client
+        .request(request)
+        .await
+        .map_err(|e| StorWeaveError::Transient(format!("http: {e}")))?;
+    let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get(hyper::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if !(200..300).contains(&status) {
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| StorWeaveError::Transient(format!("body: {e}")))?
+            .to_bytes();
+        return Err(classify_http(status, &String::from_utf8_lossy(&body)));
+    }
+    location.ok_or_else(|| StorWeaveError::Transient("upload session missing Location".into()))
+}
+
+async fn put_chunk<C>(
+    hub: &DriveHub<C>,
+    token: &str,
+    url: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+    chunk: Vec<u8>,
+) -> Result<ChunkResult, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let range = format!("bytes {start}-{}-{total}", end - 1);
+    let request = hyper::Request::builder()
+        .method(hyper::Method::PUT)
+        .uri(url)
+        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(hyper::header::CONTENT_RANGE, range)
+        .header(hyper::header::CONTENT_LENGTH, chunk.len().to_string())
+        .body(
+            http_body_util::Full::new(hyper::body::Bytes::from(chunk))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .map_err(|e| StorWeaveError::Transient(format!("request build: {e}")))?;
+    let response = hub
+        .client
+        .request(request)
+        .await
+        .map_err(|e| StorWeaveError::Transient(format!("http: {e}")))?;
+    let status = response.status().as_u16();
+    // A 308 carries `Range: bytes=0-<last>`; read it before the body is consumed.
+    let landed = response
+        .headers()
+        .get(hyper::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| confirmed_offset(Some(v)))
+        .filter(|&n| n > 0);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| StorWeaveError::Transient(format!("body: {e}")))?
+        .to_bytes();
+    match status {
+        200 | 201 => {
+            let file: google_drive3::api::File = serde_json::from_slice(&body)
+                .map_err(|e| StorWeaveError::Transient(format!("upload response: {e}")))?;
+            Ok(ChunkResult::Done(Uploaded {
+                id: file
+                    .id
+                    .ok_or_else(|| StorWeaveError::Transient("upload returned no id".into()))?,
+                etag: file.md5_checksum,
+            }))
+        }
+        308 => Ok(ChunkResult::Incomplete {
+            // Missing Range header: assume nothing landed so the stall guard
+            // retries the same chunk instead of skipping bytes.
+            next: landed.unwrap_or(start),
+        }),
+        404 | 410 => Ok(ChunkResult::SessionGone),
+        _ => Err(classify_http(status, &String::from_utf8_lossy(&body))),
+    }
+}
+
+async fn query_status<C>(
+    hub: &DriveHub<C>,
+    token: &str,
+    url: &str,
+    total: u64,
+) -> Result<Option<u64>, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let request = hyper::Request::builder()
+        .method(hyper::Method::PUT)
+        .uri(url)
+        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(hyper::header::CONTENT_RANGE, format!("bytes */{total}"))
+        .header(hyper::header::CONTENT_LENGTH, "0")
+        .body(
+            http_body_util::Full::new(hyper::body::Bytes::new())
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .map_err(|e| StorWeaveError::Transient(format!("request build: {e}")))?;
+    let response = hub
+        .client
+        .request(request)
+        .await
+        .map_err(|e| StorWeaveError::Transient(format!("http: {e}")))?;
+    let status = response.status().as_u16();
+    if status == 404 || status == 410 {
+        return Ok(None);
+    }
+    let range = response
+        .headers()
+        .get(hyper::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| confirmed_offset(Some(v)));
+    Ok(Some(range.unwrap_or(0)))
+}
+
+async fn finalize_session<C>(
+    hub: &DriveHub<C>,
+    token: &str,
+    url: &str,
+    total: u64,
+) -> Result<Option<Uploaded>, StorWeaveError>
+where
+    C: google_apis_common::Connector,
+{
+    let request = hyper::Request::builder()
+        .method(hyper::Method::PUT)
+        .uri(url)
+        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(hyper::header::CONTENT_RANGE, format!("bytes */{total}"))
+        .header(hyper::header::CONTENT_LENGTH, "0")
+        .body(
+            http_body_util::Full::new(hyper::body::Bytes::new())
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .map_err(|e| StorWeaveError::Transient(format!("request build: {e}")))?;
+    let response = hub
+        .client
+        .request(request)
+        .await
+        .map_err(|e| StorWeaveError::Transient(format!("http: {e}")))?;
+    let status = response.status().as_u16();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| StorWeaveError::Transient(format!("body: {e}")))?
+        .to_bytes();
+    match status {
+        200 | 201 => {
+            let file: google_drive3::api::File = serde_json::from_slice(&body)
+                .map_err(|e| StorWeaveError::Transient(format!("upload response: {e}")))?;
+            Ok(Some(Uploaded {
+                id: file
+                    .id
+                    .ok_or_else(|| StorWeaveError::Transient("upload returned no id".into()))?,
+                etag: file.md5_checksum,
+            }))
+        }
+        308 => Ok(None),
+        404 | 410 => Err(StorWeaveError::ResyncRequired),
+        _ => Err(classify_http(status, &String::from_utf8_lossy(&body))),
+    }
+}
+
+/// Bytes confirmed by a `308 Resume Incomplete` `Range` header (`bytes=0-N`
+/// means `N + 1` bytes landed). Missing/malformed header means none landed.
+pub fn confirmed_offset(range_header: Option<&str>) -> u64 {
+    range_header
+        .and_then(|v| v.rsplit('-').next())
+        .and_then(|last| last.trim().parse::<u64>().ok())
+        .map(|last| last + 1)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn upload_session_defaults_to_no_session() {
+        let s = UploadSession::default();
+        assert!(s.url.is_none());
+        assert_eq!(s.offset, 0);
+        let resumed = UploadSession::resume(Some("https://x".into()), 42);
+        assert_eq!(resumed.offset, 42);
+    }
+
+    #[test]
+    fn confirmed_offset_parses_308_range() {
+        assert_eq!(confirmed_offset(Some("bytes=0-0")), 1);
+        assert_eq!(confirmed_offset(Some("bytes=0-8388607")), 8 * 1024 * 1024);
+        assert_eq!(confirmed_offset(None), 0);
+        assert_eq!(confirmed_offset(Some("garbage")), 0);
+    }
+
+    #[test]
+    fn upload_target_encodes_create_and_update() {
+        let create = UploadTarget::Create {
+            name: "a.txt",
+            parent: Some("p1"),
+        };
+        assert!(matches!(create, UploadTarget::Create { name: "a.txt", .. }));
+        let update = UploadTarget::Update { file_id: "f1" };
+        assert!(matches!(update, UploadTarget::Update { file_id: "f1" }));
+    }
 }

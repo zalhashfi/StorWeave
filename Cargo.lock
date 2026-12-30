@@ -2058,6 +2058,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "rustls",
+ "serde_json",
  "storweave-core",
  "thiserror",
  "tokio",
@@ -2096,6 +2097,7 @@ version = "0.1.0"
 dependencies = [
  "fuser",
  "libc",
+ "storweave-cache",
  "storweave-core",
  "storweave-index",
  "tokio",

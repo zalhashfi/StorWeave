@@ -8,9 +8,14 @@ use storweave_core::error::StorWeaveError;
 mod bridge;
 mod mount;
 mod spike;
+mod upload;
 
 #[derive(Parser)]
-#[command(name = "storweave", version, about = "Telegram + Google Drive as one virtual drive")]
+#[command(
+    name = "storweave",
+    version,
+    about = "Telegram + Google Drive as one virtual drive"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -175,7 +180,9 @@ fn main() -> std::process::ExitCode {
                 .enable_all()
                 .build()
                 .map_err(|e| StorWeaveError::Transient(format!("runtime: {e}")))
-                .and_then(|runtime| runtime.block_on(async { spike::run(&mountpoint, options).await }))
+                .and_then(|runtime| {
+                    runtime.block_on(async { spike::run(&mountpoint, options).await })
+                })
         }
     };
     match result {
@@ -199,7 +206,11 @@ fn cmd_status(db: &std::path::Path) -> Result<(), StorWeaveError> {
         .reader()
         .call(|c| c.query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0)))
         .map_err(|e| StorWeaveError::Transient(format!("count files: {e}")))?;
-    println!("db: {} ({})", db.display(), if existed { "existing" } else { "created" });
+    println!(
+        "db: {} ({})",
+        db.display(),
+        if existed { "existing" } else { "created" }
+    );
     println!("schema_version: {version}");
     println!("files: {files}");
     println!("lru_inode_bound: {}", storweave_index::DEFAULT_LRU_INODES);

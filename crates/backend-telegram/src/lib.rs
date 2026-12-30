@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use grammers_client::session::types::PeerRef;
+pub use grammers_client::session::types::PeerRef;
 use grammers_client::{Client, SignInError};
 mod session_file;
 pub use session_file::{FileSession, FileSessionError};
@@ -77,7 +77,10 @@ impl Telegram {
     /// Connect using an existing session file. Creates the file with `0600`
     /// permissions before opening it so the on-disk session is never
     /// world-readable.
-    pub async fn connect(session_path: impl AsRef<Path>, api_id: i32) -> Result<Self, StorWeaveError> {
+    pub async fn connect(
+        session_path: impl AsRef<Path>,
+        api_id: i32,
+    ) -> Result<Self, StorWeaveError> {
         let session_path = session_path.as_ref().to_path_buf();
         restrict_session_file(&session_path)?;
         let session = Arc::new(
@@ -139,7 +142,6 @@ impl Telegram {
         }
     }
 
-
     pub async fn is_authorized(&self) -> Result<bool, StorWeaveError> {
         self.client.is_authorized().await.map_err(map_invocation)
     }
@@ -198,6 +200,69 @@ impl Telegram {
         Ok(message.id())
     }
 
+    /// Upload `size` bytes as a document named `name`, returning the message
+    /// id. `open` is called once per attempt so a retry starts a fresh stream
+    /// (e.g. a `StagingReader` over the dirty blocks) without buffering the
+    /// whole file in memory.
+    pub async fn send_stream<F, S>(
+        &self,
+        mut open: F,
+        size: usize,
+        name: String,
+        peer: PeerRef,
+    ) -> Result<i32, StorWeaveError>
+    where
+        F: FnMut() -> S,
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut flood_retries = 0u32;
+        loop {
+            let mut stream = open();
+            let attempt = async {
+                let uploaded = self
+                    .client
+                    .upload_stream(&mut stream, size, name.clone())
+                    .await
+                    .map_err(|e| StorWeaveError::Transient(format!("upload: {e}")))?;
+                self.client
+                    .send_message(
+                        peer,
+                        grammers_client::message::InputMessage::new().document(uploaded),
+                    )
+                    .await
+                    .map_err(map_invocation)
+            }
+            .await;
+            match attempt {
+                Ok(message) => return Ok(message.id()),
+                Err(e) if flood_wait_secs(&e).is_some() && flood_retries < 4 => {
+                    let secs = flood_wait_secs(&e).unwrap_or(0);
+                    let wait = Duration::from_secs(secs);
+                    if wait > MAX_FLOOD_WAIT {
+                        return Err(e);
+                    }
+                    flood_retries += 1;
+                    let jitter = Duration::from_millis((secs.max(1) * 17) % 250);
+                    tokio::time::sleep(wait + jitter).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Delete one message (copy-on-write replace: commit new, delete old).
+    pub async fn delete_message(
+        &self,
+        peer: PeerRef,
+        message_id: i32,
+    ) -> Result<(), StorWeaveError> {
+        self.client
+            .delete_messages(peer, &[message_id])
+            .await
+            .map_err(map_invocation)?;
+        Ok(())
+    }
+
     /// Metadata of the document attached to `message_id`: file name and size.
     /// Used to build a lazy `EntrySource` without downloading the file.
     pub async fn document_info(
@@ -236,7 +301,11 @@ impl Telegram {
         with_telegram_retry(
             MAX_FLOOD_WAIT,
             || async {
-                let media = media.lock().expect("media mutex").clone().expect("media refetched");
+                let media = media
+                    .lock()
+                    .expect("media mutex")
+                    .clone()
+                    .expect("media refetched");
                 stitch_ranges(start, len, |range| {
                     let media = media.clone();
                     async move {
@@ -268,7 +337,8 @@ impl Telegram {
                 .await
             },
             || async {
-                *media.lock().expect("media mutex") = Some(self.fetch_media(peer, message_id).await?);
+                *media.lock().expect("media mutex") =
+                    Some(self.fetch_media(peer, message_id).await?);
                 Ok(())
             },
         )
@@ -313,7 +383,11 @@ impl Telegram {
         with_telegram_retry(
             MAX_FLOOD_WAIT,
             || async {
-                let media = media.lock().expect("media mutex").clone().expect("media refetched");
+                let media = media
+                    .lock()
+                    .expect("media mutex")
+                    .clone()
+                    .expect("media refetched");
                 let mut download = self.client.iter_download(&media);
                 let mut file = tokio::fs::File::create(out)
                     .await
@@ -402,7 +476,9 @@ pub fn map_rpc(name: &str, value: Option<u32>, code: i32) -> StorWeaveError {
 fn map_sign_in(err: SignInError) -> StorWeaveError {
     match err {
         SignInError::InvalidCode => StorWeaveError::Unauthorized("invalid login code".into()),
-        SignInError::InvalidPassword(_) => StorWeaveError::Unauthorized("invalid 2FA password".into()),
+        SignInError::InvalidPassword(_) => {
+            StorWeaveError::Unauthorized("invalid 2FA password".into())
+        }
         SignInError::SignUpRequired => StorWeaveError::Unauthorized("sign-up required".into()),
         SignInError::PasswordRequired(_) => {
             StorWeaveError::Unauthorized("2FA password required".into())
@@ -474,7 +550,10 @@ mod tests {
         let sizes = part_sizes(big);
         assert_eq!(sum(&sizes), big);
         assert!(sizes.iter().all(|&s| s <= PART_SIZE));
-        assert!(sizes.len() > 1, "files over the single-file limit must split");
+        assert!(
+            sizes.len() > 1,
+            "files over the single-file limit must split"
+        );
         let odd = MAX_SINGLE_FILE + 1;
         assert_eq!(sum(&part_sizes(odd)), odd);
     }
@@ -485,13 +564,34 @@ mod tests {
 
     #[test]
     fn rpc_classification() {
-        assert!(matches!(map_rpc("AUTH_KEY_UNREGISTERED", None, 401), StorWeaveError::Unauthorized(_)));
-        assert_eq!(map_rpc("FILE_REFERENCE_EXPIRED", None, 400), StorWeaveError::FileReferenceExpired);
-        assert_eq!(map_rpc("FILE_REFERENCE_INVALID", None, 400), StorWeaveError::FileReferenceExpired);
-        assert!(matches!(map_rpc("CHANNEL_PRIVATE", None, 403), StorWeaveError::NotFound(_)));
-        assert!(matches!(map_rpc("FLOOD_WAIT", Some(7), 420), StorWeaveError::RateLimited(_)));
-        assert_eq!(flood_wait_secs(&map_rpc("FLOOD_WAIT", Some(42), 420)), Some(42));
-        assert!(matches!(map_rpc("INTERNAL", None, 500), StorWeaveError::Transient(_)));
+        assert!(matches!(
+            map_rpc("AUTH_KEY_UNREGISTERED", None, 401),
+            StorWeaveError::Unauthorized(_)
+        ));
+        assert_eq!(
+            map_rpc("FILE_REFERENCE_EXPIRED", None, 400),
+            StorWeaveError::FileReferenceExpired
+        );
+        assert_eq!(
+            map_rpc("FILE_REFERENCE_INVALID", None, 400),
+            StorWeaveError::FileReferenceExpired
+        );
+        assert!(matches!(
+            map_rpc("CHANNEL_PRIVATE", None, 403),
+            StorWeaveError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_rpc("FLOOD_WAIT", Some(7), 420),
+            StorWeaveError::RateLimited(_)
+        ));
+        assert_eq!(
+            flood_wait_secs(&map_rpc("FLOOD_WAIT", Some(42), 420)),
+            Some(42)
+        );
+        assert!(matches!(
+            map_rpc("INTERNAL", None, 500),
+            StorWeaveError::Transient(_)
+        ));
     }
 
     #[tokio::test]
@@ -508,7 +608,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, StorWeaveError::RateLimited(_)));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "wait above max must fail fast");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "wait above max must fail fast"
+        );
 
         let op_calls = AtomicU32::new(0);
         let refetches = AtomicU32::new(0);
